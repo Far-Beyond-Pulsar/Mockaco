@@ -30,8 +30,12 @@ use wgpui::{
 pub(crate) const CARD_WIDTH: f32 = 520.0;
 /// Tallest a hover card grows before its list scrolls.
 pub(crate) const CARD_MAX_HEIGHT: f32 = 360.0;
-pub(crate) const MENU_WIDTH: f32 = 440.0;
-pub(crate) const MENU_ROW_HEIGHT: f32 = 22.0;
+pub(crate) const MENU_WIDTH: f32 = 540.0;
+pub(crate) const MENU_ROW_HEIGHT: f32 = 24.0;
+/// Space around the rows, inside the menu's border.
+const MENU_PADDING: f32 = 4.0;
+const MENU_FOOTER_HEIGHT: f32 = 26.0;
+const BADGE_SIZE: f32 = 16.0;
 pub(crate) const MENU_MAX_ROWS: usize = 10;
 const DOCS_MAX_HEIGHT: f32 = 300.0;
 /// Code blocks longer than this are shown unhighlighted.
@@ -670,7 +674,8 @@ fn card_shell(colors: &PopupColors, width: f32) -> wgpui::Div {
         .bg(colors.background)
         .border_1()
         .border_color(colors.border)
-        .rounded(px(6.0))
+        .rounded(px(8.0))
+        .pt(px(MENU_PADDING))
         .shadow_lg()
         .occlude()
         .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
@@ -752,20 +757,29 @@ fn kind_color(kind: CompletionKind, colors: &PopupColors) -> Hsla {
     }
 }
 
-fn menu_row(
-    rank: usize,
-    session: &CompletionSession,
-    colors: &PopupColors,
-    on_pick: &Rc<dyn Fn(usize, &mut Window, &mut App)>,
-) -> AnyElement {
-    let Some(entry) = session.entry(rank) else {
-        return div().into_any_element();
-    };
-    let selected = rank == session.selected();
-    let matched = fuzzy_positions(
-        session.prefix(),
-        entry.filter_text.as_deref().unwrap_or(&entry.label),
-    );
+/// The kind of an entry as a small tinted square holding its glyph.
+fn kind_badge(kind: CompletionKind, colors: &PopupColors) -> AnyElement {
+    let color = kind_color(kind, colors);
+    let mut tint = color;
+    tint.a *= 0.18;
+    div()
+        .flex_none()
+        .size(px(BADGE_SIZE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(tint)
+        .text_size(px(11.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .child(kind.glyph())
+        .into_any_element()
+}
+
+/// The entry's name with the characters the typed text matched picked out.
+fn entry_label(entry: &CompletionEntry, prefix: &str, colors: &PopupColors) -> wgpui::Div {
+    let matched = fuzzy_positions(prefix, entry.filter_text.as_deref().unwrap_or(&entry.label));
     // Highlight matches only when the label is what was matched.
     let label_matched =
         entry.filter_text.is_none() || entry.filter_text.as_deref() == Some(&entry.label);
@@ -776,7 +790,7 @@ fn menu_row(
         .flex_none()
         .text_color(colors.foreground);
     if entry.deprecated {
-        label = label.line_through();
+        label = label.line_through().text_color(colors.muted);
     }
     // Group consecutive characters by matched/unmatched to keep the element
     // count small.
@@ -797,44 +811,76 @@ fn menu_row(
     if !group.is_empty() {
         label = label.child(label_part(group, group_matched, colors));
     }
+    label
+}
+
+/// One line: badge, name and signature hint on the left, type on the right.
+fn menu_row(
+    rank: usize,
+    session: &CompletionSession,
+    colors: &PopupColors,
+    mono: &SharedString,
+    on_pick: &Rc<dyn Fn(usize, &mut Window, &mut App)>,
+) -> AnyElement {
+    let Some(entry) = session.entry(rank) else {
+        return div().into_any_element();
+    };
+    let selected = rank == session.selected();
+    let hover = {
+        let mut hover = colors.selected;
+        hover.a *= 0.5;
+        hover
+    };
+
+    let name = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .font_family(mono.clone())
+        .child(entry_label(entry, session.prefix(), colors))
+        .when_some(entry.label_detail.clone(), |name, hint| {
+            name.child(div().flex_none().text_color(colors.muted).child(hint))
+        });
 
     let on_pick = on_pick.clone();
     div()
-        .id(ElementId::from(("completion-row", rank)))
         .w_full()
-        .h(px(MENU_ROW_HEIGHT))
-        .px(px(8.0))
-        .gap(px(8.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .when(selected, |row| row.bg(colors.selected))
-        .on_mouse_down(wgpui::MouseButton::Left, move |_, window, cx| {
-            on_pick(rank, window, cx);
-            cx.stop_propagation();
-        })
+        .px(px(MENU_PADDING))
         .child(
             div()
-                .flex_none()
-                .w(px(14.0))
-                .text_color(kind_color(entry.kind, colors))
-                .child(entry.kind.glyph()),
-        )
-        .child(label)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_color(colors.muted)
-                .child(
-                    entry
-                        .label_detail
-                        .clone()
-                        .or_else(|| entry.detail.clone())
-                        .unwrap_or_default(),
-                ),
+                .id(ElementId::from(("completion-row", rank)))
+                .w_full()
+                .h(px(MENU_ROW_HEIGHT))
+                .px(px(6.0))
+                .gap(px(8.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .when(selected, |row| row.bg(colors.selected))
+                .when(!selected, |row| row.hover(move |row| row.bg(hover)))
+                .on_mouse_down(wgpui::MouseButton::Left, move |_, window, cx| {
+                    on_pick(rank, window, cx);
+                    cx.stop_propagation();
+                })
+                .child(kind_badge(entry.kind, colors))
+                .child(name)
+                .when_some(entry.detail.clone(), |row, detail| {
+                    row.child(
+                        div()
+                            .max_w(px(MENU_WIDTH * 0.4))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(12.0))
+                            .text_color(colors.muted)
+                            .child(detail),
+                    )
+                }),
         )
         .into_any_element()
 }
@@ -868,13 +914,14 @@ pub(crate) fn completion_menu(
 
     let list_session = session.clone();
     let list_on_pick = on_pick.clone();
+    let row_font = mono.clone();
     let rows_list = uniform_list(
         "mockaco-completion-list",
         count,
         move |range, _window, _cx| {
             let session = list_session.borrow();
             range
-                .map(|rank| menu_row(rank, &session, &colors, &list_on_pick))
+                .map(|rank| menu_row(rank, &session, &colors, &row_font, &list_on_pick))
                 .collect::<Vec<_>>()
         },
     )
@@ -904,12 +951,14 @@ pub(crate) fn completion_menu(
         .overflow_hidden()
         .text_size(px(size))
         .child(rows_list)
+        .child(div().h(px(MENU_PADDING)))
         .when_some(footer, |menu, (detail, selected, total)| {
             menu.child(
                 div()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(3.0))
+                    .h(px(MENU_FOOTER_HEIGHT))
+                    .px(px(10.0))
+                    .items_center()
                     .border_t_1()
                     .border_color(colors.border)
                     .flex()
@@ -925,7 +974,8 @@ pub(crate) fn completion_menu(
                             .whitespace_nowrap()
                             .child(detail.unwrap_or_default()),
                     )
-                    .child(div().flex_none().child(format!("{selected}/{total}"))),
+                    .child(div().flex_none().child(format!("{selected}/{total}")))
+                    .child(div().flex_none().child("Tab to accept")),
             )
         });
 
@@ -961,13 +1011,15 @@ pub(crate) fn reveal(scroll: &UniformListScrollHandle, rank: usize) {
 
 /// Pixel height of the menu for `count` entries (for placement decisions).
 pub(crate) fn menu_height(count: usize) -> Pixels {
-    px(count.min(MENU_MAX_ROWS) as f32 * MENU_ROW_HEIGHT + 26.0)
+    px(count.min(MENU_MAX_ROWS) as f32 * MENU_ROW_HEIGHT
+        + MENU_PADDING * 2.0
+        + MENU_FOOTER_HEIGHT)
 }
 
 pub(crate) fn entry_doc_blocks(entry: &CompletionEntry) -> String {
     let mut markdown = String::new();
     if let Some(detail) = &entry.detail {
-        markdown.push_str("```rust\n");
+        markdown.push_str("```\n");
         markdown.push_str(detail);
         markdown.push_str("\n```\n\n");
     }

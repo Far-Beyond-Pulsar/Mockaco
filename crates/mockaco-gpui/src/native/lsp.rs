@@ -40,6 +40,7 @@ const COMPLETION_DELAY: Duration = Duration::from_millis(60);
 /// Selection rest before an entry's documentation is fetched.
 const RESOLVE_DELAY: Duration = Duration::from_millis(150);
 const POPUP_TEXT_SIZE: f32 = 13.0;
+const SIGNATURE_MAX_HEIGHT: f32 = 180.0;
 
 pub(super) struct Intel {
     pub enabled: bool,
@@ -61,9 +62,16 @@ pub(super) struct Intel {
     /// built-in ones.
     completion_triggers: Vec<char>,
     completion_docs: Option<DocsPanel>,
+    signature_card: Option<HoverCard>,
+    /// The signature request the host has not answered yet, or 0.
+    signature_request: u64,
+    /// The caret moved on since that request, so it is asked again.
+    signature_stale: bool,
+    /// The request the host has not answered yet, or 0.
     completion_request: u64,
     completion_anchor: usize,
-    completion_caret: usize,
+    /// Text was typed since that request, so its answer needs refreshing.
+    completion_stale: bool,
     completion_task: Option<Task<()>>,
     resolve_task: Option<Task<()>>,
     resolved: HashSet<u64>,
@@ -86,9 +94,12 @@ impl Default for Intel {
             completion_scroll: UniformListScrollHandle::new(),
             completion_triggers: Vec::new(),
             completion_docs: None,
+            signature_card: None,
+            signature_request: 0,
+            signature_stale: false,
             completion_request: 0,
             completion_anchor: 0,
-            completion_caret: 0,
+            completion_stale: false,
             completion_task: None,
             resolve_task: None,
             resolved: HashSet::new(),
@@ -132,6 +143,7 @@ impl WgpuiEditorView {
         if !enabled {
             self.dismiss_hover(cx);
             self.close_completion(cx);
+            self.close_signature(cx);
         }
     }
 
@@ -207,43 +219,128 @@ impl WgpuiEditorView {
     }
 
     /// Answers a [`EditorEvent::CompletionRequested`].
+    ///
+    /// An answer stays good while the caret is still in the word it was asked
+    /// for: typing on only narrows it. Requiring the document to be unchanged
+    /// would drop every answer slower than the next keystroke.
     pub fn show_completions(
         &mut self,
         request: u64,
-        version: u64,
         items: Vec<CompletionEntry>,
         cx: &mut Context<Self>,
     ) {
-        if request != self.intel.completion_request || version != self.document_version() {
+        if request != self.intel.completion_request {
             return;
         }
-        let Some(caret) = self.primary_caret() else {
+        self.intel.completion_request = 0;
+        let refresh = std::mem::take(&mut self.intel.completion_stale);
+        let anchor = self.intel.completion_anchor;
+        let Some(prefix) = self.primary_caret().and_then(|caret| self.typed_since(anchor, caret))
+        else {
+            self.close_completion(cx);
             return;
         };
-        if caret != self.intel.completion_caret {
-            return;
-        }
-        let anchor = self.intel.completion_anchor;
-        if items.is_empty() || anchor > caret {
-            self.close_completion(cx);
-            return;
-        }
-        let prefix = self
-            .surface
-            .document()
-            .text()
-            .slice(anchor..caret)
-            .into_owned();
         let session = CompletionSession::new(request, anchor, items, &prefix);
         if session.is_empty() {
-            self.close_completion(cx);
-            return;
+            self.hide_completion(cx);
+        } else {
+            self.show_session(session, cx);
         }
+        if refresh {
+            self.schedule_completion(None, cx);
+        }
+    }
+
+    /// The word typed from `anchor` to `caret`, or `None` when the caret has
+    /// left that word.
+    fn typed_since(&self, anchor: usize, caret: usize) -> Option<String> {
+        if caret < anchor {
+            return None;
+        }
+        let typed = self.surface.document().text().slice(anchor..caret);
+        typed
+            .chars()
+            .all(intel::is_word_char)
+            .then(|| typed.into_owned())
+    }
+
+    /// Opens or replaces the menu, keeping the entry the user had moved to.
+    fn show_session(&mut self, mut session: CompletionSession, cx: &mut Context<Self>) {
+        if let Some(shown) = &self.intel.completion {
+            let shown = shown.borrow();
+            if shown.anchor == session.anchor && shown.selected() > 0 {
+                if let Some(entry) = shown.selected_entry() {
+                    session.select_label(&entry.label);
+                }
+            }
+        }
+        popups::reveal(&self.intel.completion_scroll, session.selected());
         self.intel.completion = Some(Rc::new(RefCell::new(session)));
-        self.intel.completion_scroll = UniformListScrollHandle::new();
         self.intel.resolved.clear();
         self.refresh_docs(cx);
         cx.notify();
+    }
+
+    /// Answers a [`EditorEvent::SignatureHelpRequested`].
+    pub fn show_signature_help(
+        &mut self,
+        request: u64,
+        content: Option<HoverContent>,
+        cx: &mut Context<Self>,
+    ) {
+        if request != self.intel.signature_request {
+            return;
+        }
+        self.intel.signature_request = 0;
+        self.intel.signature_card = content.filter(|content| !content.is_empty()).map(|content| {
+            let blocks = popups::build_blocks(
+                &content.blocks,
+                self.surface.language(),
+                &self.surface.theme(),
+            );
+            HoverCard::new(Vec::new(), blocks)
+        });
+        if std::mem::take(&mut self.intel.signature_stale) {
+            self.request_signature(cx);
+        }
+        cx.notify();
+    }
+
+    /// Whether signature help is showing.
+    pub fn has_signature_help(&self) -> bool {
+        self.intel.signature_card.is_some()
+    }
+
+    fn request_signature(&mut self, cx: &mut Context<Self>) {
+        if self.intel.signature_request != 0 {
+            self.intel.signature_stale = true;
+            return;
+        }
+        let Some(caret) = self.primary_caret() else {
+            self.close_signature(cx);
+            return;
+        };
+        if let Some(request) = self.lsp_request(caret) {
+            self.intel.signature_request = request.id;
+            cx.emit(EditorEvent::SignatureHelpRequested(request));
+        }
+    }
+
+    /// The caret moved: a signature that is showing may no longer apply.
+    pub(super) fn follow_signature(&mut self, cx: &mut Context<Self>) {
+        if self.intel.enabled
+            && (self.intel.signature_card.is_some() || self.intel.signature_request != 0)
+        {
+            self.request_signature(cx);
+        }
+    }
+
+    pub(super) fn close_signature(&mut self, cx: &mut Context<Self>) {
+        self.intel.signature_request = 0;
+        self.intel.signature_stale = false;
+        if self.intel.signature_card.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Answers a [`EditorEvent::CompletionResolveRequested`].
@@ -536,14 +633,15 @@ impl WgpuiEditorView {
         self.dismiss_hover(cx);
         let Some(caret) = self.primary_caret() else {
             self.close_completion(cx);
+            self.close_signature(cx);
             return;
         };
         match kind {
-            EditKind::Typed(c) if intel::is_word_char(c) => {
-                if !self.refilter_completion(caret, cx) {
-                    self.schedule_completion(None, cx);
-                }
-            }
+            EditKind::Typed('(' | ',') => self.request_signature(cx),
+            _ => self.follow_signature(cx),
+        }
+        match kind {
+            EditKind::Typed(c) if intel::is_word_char(c) => self.complete_word(caret, cx),
             EditKind::Typed(c) if self.is_trigger(c, caret) => {
                 self.close_completion(cx);
                 self.schedule_completion(Some(c), cx);
@@ -557,53 +655,61 @@ impl WgpuiEditorView {
         }
     }
 
-    /// Characters after which completion is offered without an identifier
-    /// being started: member access, paths, and the separators and openers
-    /// after which a new expression or argument begins.
-    fn is_trigger(&self, c: char, caret: usize) -> bool {
-        if self.intel.completion_triggers.contains(&c) && c != ':' {
-            return true;
+    /// A character of an identifier was typed: narrow what is shown at once,
+    /// and ask (again) for the list unless an answer for this word is coming.
+    fn complete_word(&mut self, caret: usize, cx: &mut Context<Self>) {
+        let text = self.surface.document().text();
+        let start = intel::word_start_before(text, caret);
+        // A number is not a name to complete.
+        if text.char_at(start).is_some_and(|c| c.is_ascii_digit()) {
+            self.close_completion(cx);
+            return;
         }
-        match c {
-            '.' | ',' | ' ' | '(' | '[' | '{' | '=' | '<' | '&' | '!' => true,
-            ':' => caret >= 2 && self.surface.document().text().char_at(caret - 2) == Some(':'),
-            _ => false,
+        self.refilter_completion(caret, cx);
+        if self.intel.completion_request != 0 && self.intel.completion_anchor == start {
+            self.intel.completion_stale = true;
+        } else {
+            self.schedule_completion(None, cx);
         }
     }
 
-    /// Re-ranks the open menu for the text typed since its anchor. Returns
-    /// whether a menu is still open.
-    fn refilter_completion(&mut self, caret: usize, cx: &mut Context<Self>) -> bool {
+    /// Characters after which completion is offered without an identifier
+    /// being started: member access, paths, and what the server registered.
+    /// Never whitespace: a menu opened by a space would take the next Enter.
+    fn is_trigger(&self, c: char, caret: usize) -> bool {
+        match c {
+            '.' => true,
+            ':' => caret >= 2 && self.surface.document().text().char_at(caret - 2) == Some(':'),
+            _ => !c.is_whitespace() && self.intel.completion_triggers.contains(&c),
+        }
+    }
+
+    /// Re-ranks the open menu for the text typed since its anchor.
+    fn refilter_completion(&mut self, caret: usize, cx: &mut Context<Self>) {
         let Some(session) = self.intel.completion.clone() else {
-            return false;
+            return;
         };
         let anchor = session.borrow().anchor;
-        if caret < anchor {
+        let Some(prefix) = self.typed_since(anchor, caret) else {
             self.close_completion(cx);
-            return false;
-        }
-        let prefix = self
-            .surface
-            .document()
-            .text()
-            .slice(anchor..caret)
-            .into_owned();
-        if !prefix.chars().all(intel::is_word_char) {
-            self.close_completion(cx);
-            return false;
-        }
+            return;
+        };
         session.borrow_mut().refilter(&prefix);
         if session.borrow().is_empty() {
-            self.close_completion(cx);
-            return false;
+            self.hide_completion(cx);
+            return;
         }
         popups::reveal(&self.intel.completion_scroll, session.borrow().selected());
         self.refresh_docs(cx);
         cx.notify();
-        true
     }
 
     fn schedule_completion(&mut self, trigger: Option<char>, cx: &mut Context<Self>) {
+        // Not restarted by later keystrokes: the request goes out a fixed time
+        // after the first, however fast the typing.
+        if self.intel.completion_task.is_some() {
+            return;
+        }
         self.intel.completion_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COMPLETION_DELAY).await;
             let _ = this.update(cx, |view, cx| view.request_completion(trigger, cx));
@@ -625,16 +731,23 @@ impl WgpuiEditorView {
         };
         self.intel.completion_request = request.id;
         self.intel.completion_anchor = anchor;
-        self.intel.completion_caret = caret;
+        self.intel.completion_stale = false;
         cx.emit(EditorEvent::CompletionRequested { request, trigger });
     }
 
+    /// Closes the menu and forgets any request for one.
     pub(super) fn close_completion(&mut self, cx: &mut Context<Self>) {
+        self.intel.completion_task = None;
+        self.intel.completion_request = 0;
+        self.intel.completion_stale = false;
+        self.hide_completion(cx);
+    }
+
+    /// Takes the menu away; an answer still on its way may bring it back.
+    fn hide_completion(&mut self, cx: &mut Context<Self>) {
         let open = self.intel.completion.take().is_some();
         self.intel.completion_docs = None;
-        self.intel.completion_task = None;
         self.intel.resolve_task = None;
-        self.intel.completion_request = 0;
         self.intel.resolved.clear();
         if open {
             cx.notify();
@@ -691,6 +804,13 @@ impl WgpuiEditorView {
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.intel.completion.clone() else {
+            if key == "escape" {
+                self.close_completion(cx);
+                if self.intel.signature_card.is_some() {
+                    self.close_signature(cx);
+                    return true;
+                }
+            }
             return false;
         };
         let plain = !control && !alt && !platform;
@@ -782,6 +902,9 @@ impl WgpuiEditorView {
         self.surface.reveal_primary_caret();
         self.retarget_from_surface();
         cx.emit(EditorEvent::Changed);
+        if entry.insert_text.contains('(') {
+            self.request_signature(cx);
+        }
         if entry.host_data != 0 {
             cx.emit(EditorEvent::CompletionCommitted {
                 host_data: entry.host_data,
@@ -855,6 +978,25 @@ impl WgpuiEditorView {
                     ));
                 }
                 None => self.close_completion(cx),
+            }
+        }
+
+        // Above the caret's line, where the completion menu is not.
+        if let Some(card) = self.intel.signature_card.clone() {
+            if let Some((left, top, bottom)) =
+                self.primary_caret().and_then(|caret| self.overlay_position(caret))
+            {
+                let (_, card_height) = popups::card_placement(top, bottom, viewport_height);
+                let element = popups::hover_card(
+                    &card,
+                    colors,
+                    mono.clone(),
+                    POPUP_TEXT_SIZE,
+                    card_height.min(SIGNATURE_MAX_HEIGHT),
+                    window,
+                    |_: &bool, _: &mut Window, _: &mut App| {},
+                );
+                overlays.push(place(element, left, top, bottom, top < SIGNATURE_MAX_HEIGHT));
             }
         }
 
