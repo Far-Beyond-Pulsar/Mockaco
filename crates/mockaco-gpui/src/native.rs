@@ -66,6 +66,9 @@ pub enum EditorEvent {
     SaveRequested,
     /// The pointer rested on a word: answer with [`WgpuiEditorView::show_hover`].
     HoverRequested(LspRequest),
+    /// The caret may be inside a call's arguments: answer with
+    /// [`WgpuiEditorView::show_signature_help`], with `None` when it is not.
+    SignatureHelpRequested(LspRequest),
     /// Completion is wanted: answer with [`WgpuiEditorView::show_completions`].
     CompletionRequested {
         request: LspRequest,
@@ -1004,6 +1007,8 @@ impl WgpuiEditorView {
                 }
                 if outcome.document_changed {
                     self.after_edit(edit_kind, cx);
+                } else if outcome.selection_changed {
+                    self.follow_signature(cx);
                 }
                 if (outcome.selection_changed || outcome.document_changed) && self.drag != Drag::Text {
                     self.emit_selection_changed(cx);
@@ -1310,6 +1315,7 @@ impl WgpuiEditorView {
         window.focus(&self.focus_handle, cx);
         self.dismiss_hover(cx);
         self.close_completion(cx);
+        self.close_signature(cx);
         match region {
             Region::VScroll => {
                 if let Some(thumb) = self.vertical_thumb() {

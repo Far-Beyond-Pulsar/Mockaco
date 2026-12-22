@@ -299,6 +299,17 @@ impl CompletionSession {
         }
     }
 
+    /// Selects the entry called `label`, if it is still in the list.
+    pub fn select_label(&mut self, label: &str) {
+        if let Some(rank) = self
+            .ranked
+            .iter()
+            .position(|index| self.items[*index].label == label)
+        {
+            self.selected = rank;
+        }
+    }
+
     /// Fills in lazily resolved documentation/detail for the entry the host
     /// tagged with `host_data`. Returns whether such an entry exists.
     pub fn resolve(
