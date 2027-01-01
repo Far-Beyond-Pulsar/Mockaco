@@ -43,7 +43,7 @@ use wgpui::{
     LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     PathBuilder, Pixels,
     Point, Render, Rgba, ScrollDelta, ScrollWheelEvent, SharedString, Size, Style, Styled,
-    TextRun, Window,
+    Task, TextRun, Window,
 };
 
 const VBAR_WIDTH: f32 = 14.0;
@@ -182,6 +182,10 @@ pub struct WgpuiEditorView {
     intel: Intel,
     /// The find session: its matches are highlighted until [`Self::clear_find`].
     search: Option<SearchSession>,
+    /// A search running off the UI thread
+    /// ([`Self::find_query_in_background`]): its query, and the task that
+    /// applies the result. Dropping it abandons the search.
+    pending_search: Option<(SearchQuery, Task<()>)>,
 }
 
 impl EventEmitter<EditorEvent> for WgpuiEditorView {}
@@ -230,6 +234,7 @@ impl WgpuiEditorView {
             minimap_buffer: None,
             intel: Intel::default(),
             search: None,
+            pending_search: None,
         }
     }
 
@@ -514,7 +519,7 @@ impl WgpuiEditorView {
             return;
         }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.route(InputEvent::Paste(text.replace("\r\n", "\n")), cx);
+            self.route(InputEvent::Paste(text), cx);
         }
     }
 
@@ -607,12 +612,77 @@ impl WgpuiEditorView {
     /// regular expression). A regular expression that does not compile
     /// matches nothing; [`SearchQuery::error`] says why.
     pub fn find_query(&mut self, query: SearchQuery, cx: &mut Context<Self>) -> usize {
+        self.pending_search = None;
         if query.pattern.is_empty() {
             self.clear_find(cx);
             return 0;
         }
         let snapshot = self.surface.editor().snapshot();
-        let mut session = SearchSession::new(&snapshot, query);
+        let session = SearchSession::new(&snapshot, query);
+        self.show_search(session, cx)
+    }
+
+    /// [`find_query`](Self::find_query) with the scan of the document on the
+    /// background executor, for long documents. The previous search stays
+    /// shown until this one is done. A result for text that has changed since
+    /// is thrown away and the search runs again. Another search or
+    /// [`clear_find`](Self::clear_find) abandons it, and stepping or
+    /// replacing before it is done runs it at once.
+    pub fn find_query_in_background(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
+        if query.pattern.is_empty() {
+            self.clear_find(cx);
+            return;
+        }
+        let wanted = query.clone();
+        let task = cx.spawn(async move |this, cx| loop {
+            let Ok(snapshot) = this.update(cx, |view, _| view.surface.editor().snapshot()) else {
+                return;
+            };
+            let query = query.clone();
+            let session = cx
+                .background_executor()
+                .spawn(async move {
+                    let session = SearchSession::new(&snapshot, query);
+                    (snapshot, session)
+                })
+                .await;
+            let done = this.update(cx, |view, cx| {
+                let (searched, session) = session;
+                let current = view.surface.editor().snapshot();
+                // A replaced document starts its versions again, so compare
+                // the text itself too.
+                if current.version() != searched.version()
+                    || !current.text().is_same_instance(searched.text())
+                {
+                    return false;
+                }
+                view.pending_search = None;
+                view.show_search(session, cx);
+                true
+            });
+            if !matches!(done, Ok(false)) {
+                return;
+            }
+        });
+        self.pending_search = Some((wanted, task));
+    }
+
+    /// Whether a background search has yet to deliver.
+    pub fn is_searching(&self) -> bool {
+        self.pending_search.is_some()
+    }
+
+    /// Runs a background search still under way now, so that a command that
+    /// follows it acts on its matches.
+    fn finish_pending_search(&mut self, cx: &mut Context<Self>) {
+        if let Some((query, _)) = self.pending_search.take() {
+            self.find_query(query, cx);
+        }
+    }
+
+    /// Makes `session` the search, with the first match at or after the caret
+    /// selected. Returns the number of matches.
+    fn show_search(&mut self, mut session: SearchSession, cx: &mut Context<Self>) -> usize {
         let caret = self
             .surface
             .editor()
@@ -659,6 +729,7 @@ impl WgpuiEditorView {
         if self.read_only {
             return false;
         }
+        self.finish_pending_search(cx);
         self.sync_search();
         let Some(search) = self.search.as_ref() else {
             return false;
@@ -698,6 +769,7 @@ impl WgpuiEditorView {
         if self.read_only {
             return 0;
         }
+        self.finish_pending_search(cx);
         self.sync_search();
         let Some(search) = self.search.as_ref() else {
             return 0;
@@ -734,6 +806,7 @@ impl WgpuiEditorView {
 
     /// Ends the search and removes its highlights.
     pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        self.pending_search = None;
         if self.search.take().is_some() {
             self.surface.set_search(None);
             cx.notify();
@@ -741,6 +814,7 @@ impl WgpuiEditorView {
     }
 
     fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        self.finish_pending_search(cx);
         self.sync_search();
         let search = self.search.as_mut()?;
         let found = if forward {
@@ -1145,7 +1219,7 @@ impl WgpuiEditorView {
                 "v" => {
                     if !self.read_only {
                         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            self.route(InputEvent::Paste(text.replace("\r\n", "\n")), cx);
+                            self.route(InputEvent::Paste(text), cx);
                         }
                     }
                     cx.stop_propagation();

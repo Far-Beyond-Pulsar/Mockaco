@@ -234,6 +234,27 @@ impl Text {
         })
     }
 
+    /// The line ending most lines use: `"\r\n"` or `"\n"`, the latter for a
+    /// tie or a text of one line. Scans the whole text.
+    pub fn line_ending(&self) -> &'static str {
+        let (mut lf, mut crlf, mut previous) = (0usize, 0usize, 0u8);
+        for byte in self.chunks().flat_map(str::bytes) {
+            if byte == b'\n' {
+                if previous == b'\r' {
+                    crlf += 1;
+                } else {
+                    lf += 1;
+                }
+            }
+            previous = byte;
+        }
+        if crlf > lf {
+            "\r\n"
+        } else {
+            "\n"
+        }
+    }
+
     pub fn byte_to_line(&self, byte: usize) -> Result<usize, PositionError> {
         if byte > self.len() {
             return Err(PositionError::OutOfBounds {

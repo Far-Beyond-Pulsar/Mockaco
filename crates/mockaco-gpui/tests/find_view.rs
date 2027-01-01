@@ -243,3 +243,53 @@ fn add_next_occurrence_grows_the_selection_set() {
         "q + q + bar + q\n"
     );
 }
+
+#[test]
+fn a_background_search_applies_to_the_text_it_searched() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, "a b a");
+
+    view.update(cx, |view, cx| {
+        view.find_query_in_background(mockaco_core::SearchQuery::new("a"), cx);
+        assert!(view.is_searching());
+        assert_eq!(view.find_status(), None, "nothing until it is done");
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        assert!(!view.is_searching());
+        assert_eq!(view.find_status(), Some((Some(0), 2)));
+    });
+    assert_eq!(selection(&view, cx), 0..1);
+
+    // The text is replaced while the search is under way: the search runs
+    // again on the new text.
+    view.update(cx, |view, cx| {
+        view.find_query_in_background(mockaco_core::SearchQuery::new("b"), cx);
+        view.replace_text("b b b", cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(0), 3))
+    );
+
+    // Closing the search abandons it.
+    view.update(cx, |view, cx| {
+        view.find_query_in_background(mockaco_core::SearchQuery::new("b"), cx);
+        view.clear_find(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.find_status()), None);
+
+    // Stepping before it is done runs it at once.
+    let found = view.update(cx, |view, cx| {
+        view.find_query_in_background(mockaco_core::SearchQuery::new("b"), cx);
+        view.find_next(cx)
+    });
+    assert_eq!(found, Some((1, 3)));
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(1), 3))
+    );
+}
