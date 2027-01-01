@@ -637,10 +637,46 @@ impl InputOutcome {
     }
 }
 
+/// What one indent level is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IndentStyle {
+    #[default]
+    Spaces,
+    Tabs,
+}
+
+/// What most indented lines of `text` start with, or `None` when no line is
+/// indented or both are as common. A single leading space does not count:
+/// it is how block comments line up in files indented either way.
+fn detect_indent_style(text: &mockaco_core::Text) -> Option<IndentStyle> {
+    let (mut tabs, mut spaces) = (0usize, 0usize);
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with('\t') {
+            tabs += 1;
+        } else if line.starts_with("  ") {
+            spaces += 1;
+        }
+    }
+    match tabs.cmp(&spaces) {
+        std::cmp::Ordering::Greater => Some(IndentStyle::Tabs),
+        std::cmp::Ordering::Less => Some(IndentStyle::Spaces),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
 /// Framework-independent editor presentation state.
 #[derive(Debug)]
 pub struct EditorSurface {
     editor: EditorState,
+    /// The line ending Enter and paste add, read when the text was loaded.
+    line_ending: &'static str,
+    /// What the loaded text is indented with, if it says.
+    detected_indent: Option<IndentStyle>,
+    /// The host's setting, used when the text does not say.
+    fallback_indent: IndentStyle,
     display: DisplayMap,
     language_worker: Option<LanguageWorker>,
     /// The analysis last sent to the worker: `(document version, bytes)`.
@@ -706,6 +742,9 @@ impl EditorSurface {
         let highlights = IncrementalHighlights::new();
         let display = DisplayMap::new(&snapshot, display_config);
         let mut surface = Self {
+            line_ending: snapshot.text().line_ending(),
+            detected_indent: detect_indent_style(snapshot.text()),
+            fallback_indent: IndentStyle::default(),
             editor,
             display,
             language_worker,
@@ -729,6 +768,24 @@ impl EditorSurface {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// The line ending Enter and paste add: the one most lines of the loaded
+    /// text had (`"\n"` without any).
+    pub fn line_ending(&self) -> &'static str {
+        self.line_ending
+    }
+
+    /// What Tab, Shift+Tab and Enter indent this document with: what most of
+    /// its indented lines used when it was loaded, else the host's
+    /// [fallback](Self::set_indent_fallback).
+    pub fn indent_style(&self) -> IndentStyle {
+        self.detected_indent.unwrap_or(self.fallback_indent)
+    }
+
+    /// The host's setting for documents whose text does not say.
+    pub fn set_indent_fallback(&mut self, style: IndentStyle) {
+        self.fallback_indent = style;
     }
 
     /// Switches the highlighting/folding language and re-derives the
@@ -802,6 +859,8 @@ impl EditorSurface {
         self.editor = EditorState::new(text);
         self.mark_full_sync();
         let snapshot = self.editor.snapshot();
+        self.line_ending = snapshot.text().line_ending();
+        self.detected_indent = detect_indent_style(snapshot.text());
         let config = self.display.config().clone();
         self.display = DisplayMap::new(&snapshot, config);
         self.refresh_language_state(&snapshot);
@@ -2017,6 +2076,28 @@ fn char_class(character: char) -> CharClass {
 
 /// Next word boundary from `from`: skip whitespace, then one run of a single
 /// character class.
+/// The caret position after `at`. A CR+LF line ending is one step.
+fn next_boundary(text: &mockaco_core::Text, at: usize) -> usize {
+    match text.char_at(at) {
+        Some('\r') if text.char_at(at + 1) == Some('\n') => at + 2,
+        Some(character) => at + character.len_utf8(),
+        None => at,
+    }
+}
+
+/// The caret position before `at`. A CR+LF line ending is one step.
+fn previous_boundary(text: &mockaco_core::Text, at: usize) -> usize {
+    let mut before = text.chars_before(at);
+    match before.next() {
+        Some((offset, '\n')) => match before.next() {
+            Some((cr, '\r')) => cr,
+            _ => offset,
+        },
+        Some((offset, _)) => offset,
+        None => 0,
+    }
+}
+
 fn word_boundary(text: &mockaco_core::Text, from: usize, forward: bool) -> usize {
     let from = from.min(text.len());
     if forward {
@@ -2221,6 +2302,14 @@ impl InputRouter {
         surface.display.config().tab_width.max(1)
     }
 
+    /// One indent level.
+    fn indent_unit(surface: &EditorSurface) -> String {
+        match surface.indent_style() {
+            IndentStyle::Tabs => "\t".to_owned(),
+            IndentStyle::Spaces => " ".repeat(Self::tab_width(surface)),
+        }
+    }
+
     /// Moves every selection head with `target`, extending when requested.
     fn move_to(
         &mut self,
@@ -2292,7 +2381,8 @@ impl InputRouter {
     /// Enter: keeps the current line's indentation, adds one level after an
     /// opening bracket, and splits `{|}` onto three lines.
     fn newline(&mut self, surface: &mut EditorSurface) -> Result<InputOutcome, SurfaceError> {
-        let unit = " ".repeat(Self::tab_width(surface));
+        let unit = Self::indent_unit(surface);
+        let eol = surface.line_ending();
         let text = surface.editor.document().text();
         let map = surface.editor.document().position_map();
         let selections = surface.editor.selections().clone();
@@ -2320,13 +2410,13 @@ impl InputRouter {
                 (before, after),
                 (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
             );
-            let mut first = format!("\n{leading}");
+            let mut first = format!("{eol}{leading}");
             if opens {
                 first.push_str(&unit);
             }
             let caret = first.len();
             let insert = if closes {
-                format!("{first}\n{leading}")
+                format!("{first}{eol}{leading}")
             } else {
                 first
             };
@@ -2356,10 +2446,11 @@ impl InputRouter {
     }
 
     /// Tab: indents every touched line for a multi-line selection, otherwise
-    /// inserts spaces up to the next tab stop.
+    /// inserts a tab, or spaces up to the next tab stop.
     fn indent(&mut self, surface: &mut EditorSurface) -> Result<InputOutcome, SurfaceError> {
         let width = Self::tab_width(surface);
-        let unit = " ".repeat(width);
+        let unit = Self::indent_unit(surface);
+        let style = surface.indent_style();
         let text = surface.editor.document().text();
         let map = surface.editor.document().position_map();
         let selections = surface.editor.selections().clone();
@@ -2380,7 +2471,11 @@ impl InputRouter {
                     .fold(0, |column, c| {
                         column + if c == '\t' { width - column % width } else { 1 }
                     });
-                Edit::replace(range, " ".repeat(width - column % width))
+                let insert = match style {
+                    IndentStyle::Tabs => "\t".to_owned(),
+                    IndentStyle::Spaces => " ".repeat(width - column % width),
+                };
+                Edit::replace(range, insert)
             });
             let transaction = Transaction::from_edits(edits);
             let applied = surface.apply_transaction(&transaction, self.grouping())?;
@@ -2477,7 +2572,14 @@ impl InputRouter {
             EditCommand::InsertText(text) => self.insert_text(surface, text),
             EditCommand::Copy => Ok(InputOutcome::handled()),
             EditCommand::Cut => self.cut(surface),
-            EditCommand::Paste(text) => self.insert_text(surface, text),
+            EditCommand::Paste(text) => {
+                // Pasted lines end as the document's do.
+                let mut text = text.replace("\r\n", "\n");
+                if surface.line_ending() != "\n" {
+                    text = text.replace('\n', surface.line_ending());
+                }
+                self.insert_text(surface, text)
+            }
             EditCommand::Newline => self.newline(surface),
             EditCommand::Tab => self.indent(surface),
             EditCommand::Outdent => self.outdent(surface),
@@ -2633,12 +2735,11 @@ impl InputRouter {
                 return Some(range);
             }
             if backward {
-                text.chars_before(selection.head)
-                    .next()
-                    .map(|(offset, _)| offset..selection.head)
+                let start = previous_boundary(text, selection.head);
+                (start != selection.head).then_some(start..selection.head)
             } else {
-                text.char_at(selection.head)
-                    .map(|character| selection.head..selection.head + character.len_utf8())
+                let end = next_boundary(text, selection.head);
+                (end != selection.head).then_some(selection.head..end)
             }
         });
         let transaction = Transaction::from_edits(edits.map(mockaco_core::Edit::delete));
@@ -2680,15 +2781,8 @@ impl InputRouter {
                 .position_map()
                 .line_start(line)
                 .unwrap_or(selection.cursor());
-            let mut end = surface
-                .editor
-                .document()
-                .position_map()
-                .line_end(line)
-                .unwrap_or(selection.cursor());
-            if end < text.len() {
-                end += text.char_at(end).map_or(0, char::len_utf8);
-            }
+            // The whole line, its line ending included.
+            let end = text.line_start(line + 1).unwrap_or(text.len());
             if start != end {
                 edits.push(Edit::delete(start..end));
             }
@@ -2733,14 +2827,9 @@ impl InputRouter {
                     selection.head
                 };
                 let target = if right {
-                    text.char_at(cursor)
-                        .map(|character| cursor + character.len_utf8())
-                        .unwrap_or(cursor)
+                    next_boundary(text, cursor)
                 } else {
-                    text.chars_before(cursor)
-                        .next()
-                        .map(|(offset, _)| offset)
-                        .unwrap_or(0)
+                    previous_boundary(text, cursor)
                 };
                 if extend {
                     Selection::range(selection.anchor, target)
@@ -3127,6 +3216,127 @@ mod tests {
 
     fn surface(text: &str) -> EditorSurface {
         EditorSurface::new(text, DisplayConfig::wrapped(20), SurfaceGeometry::default())
+    }
+
+    fn press(router: &mut InputRouter, surface: &mut EditorSurface, key: Key, shift: bool) {
+        let modifiers = KeyModifiers {
+            shift,
+            ..KeyModifiers::default()
+        };
+        router
+            .route(surface, InputEvent::Key(KeyEvent { key, modifiers }))
+            .unwrap();
+    }
+
+    fn put_carets(surface: &mut EditorSurface, carets: &[usize]) {
+        surface
+            .editor
+            .set_selections(SelectionSet::new(carets.iter().map(|c| Selection::caret(*c))));
+    }
+
+    fn carets(surface: &EditorSurface) -> Vec<usize> {
+        surface
+            .editor
+            .selections()
+            .selections()
+            .iter()
+            .map(|selection| selection.head)
+            .collect()
+    }
+
+    fn content(surface: &EditorSurface) -> String {
+        surface.editor.document().text().to_string()
+    }
+
+    #[test]
+    fn enter_and_paste_keep_the_documents_line_ending() {
+        for eol in ["\n", "\r\n"] {
+            let n = eol.len();
+            let mut router = InputRouter::default();
+            let mut s = surface(&format!("ab{eol}cd{eol}"));
+            put_carets(&mut s, &[2, 2 + n + 2]);
+            press(&mut router, &mut s, Key::Enter, false);
+            assert_eq!(content(&s), format!("ab{eol}{eol}cd{eol}{eol}"));
+            assert_eq!(carets(&s), vec![2 + n, 2 + n + n + 2 + n]);
+
+            let mut s = surface(&format!("ab{eol}cd{eol}"));
+            put_carets(&mut s, &[2, 2 + n + 2]);
+            router
+                .route(&mut s, InputEvent::Paste("x\r\ny\nz".into()))
+                .unwrap();
+            let pasted = format!("x{eol}y{eol}z");
+            assert_eq!(content(&s), format!("ab{pasted}{eol}cd{pasted}{eol}"));
+            let first = 2 + pasted.len();
+            assert_eq!(carets(&s), vec![first, first + n + 2 + pasted.len()]);
+        }
+    }
+
+    #[test]
+    fn a_mixed_file_uses_its_most_common_line_ending() {
+        assert_eq!(surface("a\r\nb\r\nc\nd").line_ending(), "\r\n");
+        assert_eq!(surface("a\r\nb\nc\nd").line_ending(), "\n");
+        assert_eq!(surface("one line").line_ending(), "\n");
+        let mut s = surface("a\n");
+        s.replace_text("a\r\n");
+        assert_eq!(s.line_ending(), "\r\n");
+    }
+
+    #[test]
+    fn a_crlf_is_one_step_for_arrows_deletion_and_line_cut() {
+        let mut router = InputRouter::default();
+        let mut s = surface("ab\r\ncd");
+        put_carets(&mut s, &[2]);
+        press(&mut router, &mut s, Key::Right, false);
+        assert_eq!(carets(&s), vec![4]);
+        press(&mut router, &mut s, Key::Left, false);
+        assert_eq!(carets(&s), vec![2]);
+        press(&mut router, &mut s, Key::Delete, false);
+        assert_eq!(content(&s), "abcd");
+        let mut s = surface("ab\r\ncd");
+        put_carets(&mut s, &[4]);
+        press(&mut router, &mut s, Key::Backspace, false);
+        assert_eq!(content(&s), "abcd");
+        let mut s = surface("ab\r\ncd");
+        put_carets(&mut s, &[1]);
+        router.cut(&mut s).unwrap();
+        assert_eq!(content(&s), "cd");
+    }
+
+    #[test]
+    fn indentation_follows_the_file_then_the_setting() {
+        assert_eq!(surface("a\n\tb\n").indent_style(), IndentStyle::Tabs);
+        assert_eq!(surface("a\n    b\n").indent_style(), IndentStyle::Spaces);
+        // Comment continuation lines and blank lines say nothing.
+        assert_eq!(
+            surface("/*\n * x\n */\n \t\n\ty\n").indent_style(),
+            IndentStyle::Tabs
+        );
+        let mut s = surface("a\n");
+        assert_eq!(s.indent_style(), IndentStyle::Spaces);
+        s.set_indent_fallback(IndentStyle::Tabs);
+        assert_eq!(s.indent_style(), IndentStyle::Tabs);
+        s.replace_text("a\n  b\n");
+        assert_eq!(s.indent_style(), IndentStyle::Spaces, "the file wins");
+    }
+
+    #[test]
+    fn tab_enter_and_shift_tab_use_tabs_in_a_tab_file() {
+        let mut router = InputRouter::default();
+        let mut s = surface("\tif x {}\r\n");
+        put_carets(&mut s, &[7]);
+        press(&mut router, &mut s, Key::Enter, false);
+        assert_eq!(content(&s), "\tif x {\r\n\t\t\r\n\t}\r\n");
+        assert_eq!(carets(&s), vec![11]);
+        press(&mut router, &mut s, Key::Tab, false);
+        assert_eq!(content(&s), "\tif x {\r\n\t\t\t\r\n\t}\r\n");
+        assert_eq!(carets(&s), vec![12]);
+        press(&mut router, &mut s, Key::Tab, true);
+        assert_eq!(content(&s), "\tif x {\r\n\t\t\r\n\t}\r\n");
+        // A selection over two lines gets one tab on each.
+        s.editor
+            .set_selections(SelectionSet::new([Selection::range(0, 11)]));
+        press(&mut router, &mut s, Key::Tab, false);
+        assert_eq!(content(&s), "\t\tif x {\r\n\t\t\t\r\n\t}\r\n");
     }
 
     #[test]
