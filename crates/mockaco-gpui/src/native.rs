@@ -25,7 +25,7 @@ pub use review::REVIEW_BLOCK_BASE;
 use self::lsp::{EditKind, Intel};
 use mockaco_core::{
     Affinity, CaseSensitivity, Edit, Grouping, SearchQuery, SearchSession, Selection, SelectionSet,
-    TextPosition, Transaction,
+    Text, TextPosition, Transaction,
 };
 use mockaco_renderer::{
     DIAGNOSTIC_ERROR_STYLE_ID, DIAGNOSTIC_HINT_STYLE_ID, DIAGNOSTIC_INFO_STYLE_ID,
@@ -33,7 +33,7 @@ use mockaco_renderer::{
 };
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use wgpui::{
     div, fill, font, point, px, size,
     AnyElement, AnyView, App, Bounds, ClipboardItem, ContentMask, Context, Corners,
@@ -46,6 +46,11 @@ use wgpui::{
     Task, TextRun, Window,
 };
 
+/// Documents longer than this are searched again off the UI thread after an
+/// edit; shorter ones at once.
+const BACKGROUND_SEARCH_BYTES: usize = 256 * 1024;
+/// How long typing must pause before a long document is searched again.
+const RESEARCH_DELAY: Duration = Duration::from_millis(150);
 const VBAR_WIDTH: f32 = 14.0;
 const HBAR_HEIGHT: f32 = 12.0;
 const THUMB_THICKNESS: f32 = 8.0;
@@ -182,10 +187,19 @@ pub struct WgpuiEditorView {
     intel: Intel,
     /// The find session: its matches are highlighted until [`Self::clear_find`].
     search: Option<SearchSession>,
-    /// A search running off the UI thread
-    /// ([`Self::find_query_in_background`]): its query, and the task that
-    /// applies the result. Dropping it abandons the search.
-    pending_search: Option<(SearchQuery, Task<()>)>,
+    /// The text `search` was made from.
+    searched_text: Option<Text>,
+    /// A search waiting to run or running off the UI thread.
+    pending_search: Option<PendingSearch>,
+}
+
+struct PendingSearch {
+    query: SearchQuery,
+    /// Select and reveal the match at the caret when it is done: the host
+    /// asked for it and the user has not edited since.
+    select: bool,
+    /// Applies the result. Dropping it abandons the search.
+    _task: Task<()>,
 }
 
 impl EventEmitter<EditorEvent> for WgpuiEditorView {}
@@ -234,6 +248,7 @@ impl WgpuiEditorView {
             minimap_buffer: None,
             intel: Intel::default(),
             search: None,
+            searched_text: None,
             pending_search: None,
         }
     }
@@ -433,6 +448,7 @@ impl WgpuiEditorView {
         self.surface.replace_text(text);
         self.y_scroll.jump_to(0.0);
         self.x_scroll.jump_to(0.0);
+        self.follow_change(false, cx);
         cx.notify();
     }
 
@@ -619,7 +635,7 @@ impl WgpuiEditorView {
         }
         let snapshot = self.surface.editor().snapshot();
         let session = SearchSession::new(&snapshot, query);
-        self.show_search(session, cx)
+        self.show_search(session, snapshot.text().clone(), cx)
     }
 
     /// [`find_query`](Self::find_query) with the scan of the document on the
@@ -633,62 +649,197 @@ impl WgpuiEditorView {
             self.clear_find(cx);
             return;
         }
-        let wanted = query.clone();
-        let task = cx.spawn(async move |this, cx| loop {
-            let Ok(snapshot) = this.update(cx, |view, _| view.surface.editor().snapshot()) else {
-                return;
-            };
-            let query = query.clone();
-            let session = cx
-                .background_executor()
-                .spawn(async move {
-                    let session = SearchSession::new(&snapshot, query);
-                    (snapshot, session)
-                })
-                .await;
-            let done = this.update(cx, |view, cx| {
-                let (searched, session) = session;
-                let current = view.surface.editor().snapshot();
-                // A replaced document starts its versions again, so compare
-                // the text itself too.
-                if current.version() != searched.version()
-                    || !current.text().is_same_instance(searched.text())
-                {
-                    return false;
-                }
-                view.pending_search = None;
-                view.show_search(session, cx);
-                true
-            });
-            if !matches!(done, Ok(false)) {
-                return;
-            }
-        });
-        self.pending_search = Some((wanted, task));
+        self.spawn_search(query, true, Duration::ZERO, cx);
     }
 
-    /// Whether a background search has yet to deliver.
+    /// Searches on the background executor once `delay` has passed, replacing
+    /// any search not yet done.
+    fn spawn_search(
+        &mut self,
+        query: SearchQuery,
+        select: bool,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = query.clone();
+        let task = cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            loop {
+                let Ok(snapshot) = this.update(cx, |view, _| view.surface.editor().snapshot())
+                else {
+                    return;
+                };
+                let query = query.clone();
+                let session = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let session = SearchSession::new(&snapshot, query);
+                        (snapshot, session)
+                    })
+                    .await;
+                let done = this.update(cx, |view, cx| {
+                    let (searched, session) = session;
+                    let current = view.surface.editor().snapshot();
+                    // A replaced document starts its versions again, so compare
+                    // the text itself too.
+                    if current.version() != searched.version()
+                        || !current.text().is_same_instance(searched.text())
+                    {
+                        return false;
+                    }
+                    let text = searched.text().clone();
+                    if view
+                        .pending_search
+                        .take()
+                        .is_some_and(|search| search.select)
+                    {
+                        view.show_search(session, text, cx);
+                    } else {
+                        view.install_search(session, text);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(done, Ok(false)) {
+                    return;
+                }
+            }
+        });
+        self.pending_search = Some(PendingSearch {
+            query: wanted,
+            select,
+            _task: task,
+        });
+    }
+
+    /// Whether a search has yet to deliver: one in the background, or the one
+    /// due after an edit to a long document.
     pub fn is_searching(&self) -> bool {
         self.pending_search.is_some()
     }
 
-    /// Runs a background search still under way now, so that a command that
-    /// follows it acts on its matches.
-    fn finish_pending_search(&mut self, cx: &mut Context<Self>) {
-        if let Some((query, _)) = self.pending_search.take() {
-            self.find_query(query, cx);
+    /// Keeps the search with a document that changed. `edited` is a change to
+    /// the text in place, as opposed to a new document. The highlights have
+    /// already moved with an edit; a long document is searched again in the
+    /// background, once typing pauses. The selection stays where it is.
+    fn follow_change(&mut self, edited: bool, cx: &mut Context<Self>) {
+        let pending = self.pending_search.as_mut().map(|search| {
+            // Selecting a match now would take the caret from under the user.
+            search.select &= !edited;
+            search.query.clone()
+        });
+        if pending.is_some() && !edited {
+            // It sees the new document and runs again.
+            return;
         }
+        let stale = pending.is_some() || self.search_is_stale();
+        let Some(query) = pending.or_else(|| self.search_query()) else {
+            return;
+        };
+        if !stale {
+            return;
+        }
+        if self.surface.document().text().len() > BACKGROUND_SEARCH_BYTES {
+            let delay = if edited {
+                RESEARCH_DELAY
+            } else {
+                Duration::ZERO
+            };
+            self.spawn_search(query, false, delay, cx);
+        } else {
+            self.pending_search = None;
+            self.search_now(query);
+        }
+    }
+
+    /// Makes the search match the current text now, so that a command acts on
+    /// it.
+    fn bring_search_up_to_date(&mut self, cx: &mut Context<Self>) {
+        match self.pending_search.take() {
+            Some(search) if search.select => {
+                self.find_query(search.query, cx);
+            }
+            Some(search) => self.search_now(search.query),
+            None if self.search_is_stale() => {
+                if let Some(query) = self.search_query() {
+                    self.search_now(query);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn search_query(&self) -> Option<SearchQuery> {
+        self.search.as_ref().map(|search| search.query().clone())
+    }
+
+    fn search_is_stale(&self) -> bool {
+        self.search.is_some()
+            && !self.searched_text.as_ref().is_some_and(|searched| {
+                searched.is_same_instance(self.surface.editor().snapshot().text())
+            })
+    }
+
+    fn search_now(&mut self, query: SearchQuery) {
+        let snapshot = self.surface.editor().snapshot();
+        let session = SearchSession::new(&snapshot, query);
+        self.install_search(session, snapshot.text().clone());
+    }
+
+    /// Replaces the search with a newer one, without moving the selection.
+    /// The current match stays where its highlight has moved to, or becomes
+    /// the one at the caret when that is gone or the query is new.
+    fn install_search(&mut self, session: SearchSession, text: Text) {
+        let caret = self.caret_start();
+        let from = match &self.search {
+            Some(old) if old.query() == session.query() => match old.current_match_index() {
+                Some(_) => self
+                    .surface
+                    .current_search_highlight()
+                    .map_or(caret, |range| range.start),
+                None => usize::MAX,
+            },
+            _ => caret,
+        };
+        self.set_search_from(session, text, from);
+        self.surface.set_search(self.search.as_ref());
+    }
+
+    /// Stores `session`, made from `text`, with the first match at or after
+    /// `from` current (none without one).
+    fn set_search_from(&mut self, mut session: SearchSession, text: Text, from: usize) {
+        if let Some(index) = session
+            .matches()
+            .iter()
+            .position(|range| range.start >= from)
+        {
+            for _ in 0..=index {
+                session.next_match();
+            }
+        }
+        self.search = Some(session);
+        self.searched_text = Some(text);
+    }
+
+    fn caret_start(&self) -> usize {
+        self.surface
+            .editor()
+            .selections()
+            .primary()
+            .map_or(0, |selection| selection.ordered_range().start)
     }
 
     /// Makes `session` the search, with the first match at or after the caret
     /// selected. Returns the number of matches.
-    fn show_search(&mut self, mut session: SearchSession, cx: &mut Context<Self>) -> usize {
-        let caret = self
-            .surface
-            .editor()
-            .selections()
-            .primary()
-            .map_or(0, |selection| selection.ordered_range().start);
+    fn show_search(
+        &mut self,
+        mut session: SearchSession,
+        text: Text,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let caret = self.caret_start();
         // Start just before the first match at or after the caret, so
         // `next_match` lands on it (wrapping to the first match).
         let first = session
@@ -701,6 +852,7 @@ impl WgpuiEditorView {
         }
         let count = session.matches().len();
         self.search = Some(session);
+        self.searched_text = Some(text);
         self.show_current_match(cx);
         count
     }
@@ -729,8 +881,7 @@ impl WgpuiEditorView {
         if self.read_only {
             return false;
         }
-        self.finish_pending_search(cx);
-        self.sync_search();
+        self.bring_search_up_to_date(cx);
         let Some(search) = self.search.as_ref() else {
             return false;
         };
@@ -769,8 +920,7 @@ impl WgpuiEditorView {
         if self.read_only {
             return 0;
         }
-        self.finish_pending_search(cx);
-        self.sync_search();
+        self.bring_search_up_to_date(cx);
         let Some(search) = self.search.as_ref() else {
             return 0;
         };
@@ -814,8 +964,7 @@ impl WgpuiEditorView {
     }
 
     fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
-        self.finish_pending_search(cx);
-        self.sync_search();
+        self.bring_search_up_to_date(cx);
         let search = self.search.as_mut()?;
         let found = if forward {
             search.next_match().is_some()
@@ -830,42 +979,15 @@ impl WgpuiEditorView {
         Some((search.current_match_index()?, search.matches().len()))
     }
 
-    /// Re-runs the search against the current text when the document moved
-    /// on since it was made, keeping the current match by position.
-    fn sync_search(&mut self) {
-        let version = self.surface.editor().snapshot().version();
-        let Some(search) = self.search.as_ref() else {
-            return;
-        };
-        if search.document_version() == version {
-            return;
-        }
-        let previous = search
-            .current_match()
-            .map_or(usize::MAX, |range| range.start);
-        self.rebuild_search_from(previous);
-        let search = self.search.as_ref();
-        self.surface.set_search(search);
-    }
-
     /// Re-runs the search on the current text, with the first match at or
     /// after `from` current (none for `usize::MAX`).
     fn rebuild_search_from(&mut self, from: usize) {
-        let Some(query) = self.search.as_ref().map(|search| search.query().clone()) else {
+        let Some(query) = self.search_query() else {
             return;
         };
         let snapshot = self.surface.editor().snapshot();
-        let mut session = SearchSession::new(&snapshot, query);
-        if let Some(index) = session
-            .matches()
-            .iter()
-            .position(|range| range.start >= from)
-        {
-            for _ in 0..=index {
-                session.next_match();
-            }
-        }
-        self.search = Some(session);
+        let session = SearchSession::new(&snapshot, query);
+        self.set_search_from(session, snapshot.text().clone(), from);
     }
 
     /// Selects and reveals the current match, and repaints the highlights.
@@ -1072,7 +1194,7 @@ impl WgpuiEditorView {
         match self.input_router.route(&mut self.surface, event) {
             Ok(outcome) => {
                 if outcome.document_changed {
-                    self.sync_search();
+                    self.follow_change(true, cx);
                     cx.emit(EditorEvent::Changed);
                 } else if outcome.selection_changed {
                     // Moving the caret ends hover and completion.
@@ -1113,7 +1235,7 @@ impl WgpuiEditorView {
             self.close_completion(cx);
             self.surface.reveal_primary_caret();
             self.retarget_from_surface();
-            self.sync_search();
+            self.follow_change(true, cx);
             cx.emit(EditorEvent::Changed);
             cx.notify();
         }

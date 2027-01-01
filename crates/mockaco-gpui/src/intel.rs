@@ -11,6 +11,7 @@
 //! benchmarked without a window.
 
 use crate::markdown::{self, Block};
+use crate::IndentStyle;
 use std::ops::Range;
 
 /// A text edit in byte offsets of the document at request time.
@@ -580,6 +581,96 @@ fn parse_braced(
     }
 }
 
+/// `text` with each of its line breaks written as `eol`.
+pub(crate) fn with_line_ending(text: &str, eol: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    if eol == "\n" {
+        text
+    } else {
+        text.replace('\n', eol)
+    }
+}
+
+/// Fits inserted `text` to a document: lines end with `eol`, and each line
+/// after the first starts with `base` (the indentation of the line it is
+/// inserted on) followed by its own indentation in the document's `style`.
+/// With tabs, a level of spaces is the smallest indentation of two or more
+/// that `text` uses, at most `tab_width`; spaces left over are kept.
+/// `selection`, a range in `text`, is returned as a range in the result.
+pub(crate) fn fit_to_document(
+    text: &str,
+    selection: Range<usize>,
+    eol: &str,
+    style: IndentStyle,
+    tab_width: usize,
+    base: &str,
+) -> (String, Range<usize>) {
+    let space_level = text
+        .split('\n')
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start_matches(' ').len())
+        .filter(|spaces| *spaces >= 2)
+        .min()
+        .filter(|spaces| *spaces <= tab_width || spaces % tab_width != 0)
+        .unwrap_or(tab_width);
+    let restyle = |indent: &str| match style {
+        IndentStyle::Spaces => indent.replace('\t', &" ".repeat(tab_width)),
+        IndentStyle::Tabs => {
+            let tabs = indent.matches('\t').count();
+            let spaces = indent.len() - tabs;
+            "\t".repeat(tabs + spaces / space_level) + &" ".repeat(spaces % space_level)
+        }
+    };
+
+    let mut out = String::new();
+    let mut mapped = [0, 0];
+    let mut line_start = 0;
+    let mut lines = text.split('\n').enumerate().peekable();
+    while let Some((index, raw)) = lines.next() {
+        let last = lines.peek().is_none();
+        let line = if last {
+            raw
+        } else {
+            raw.strip_suffix('\r').unwrap_or(raw)
+        };
+        let own = if index == 0 {
+            0
+        } else {
+            line.len() - line.trim_start_matches([' ', '\t']).len()
+        };
+        let line_end = line_start + raw.len();
+        let holds = |offset: usize| (line_start..=line_end).contains(&offset);
+        // An empty line stays empty unless the caret or the rest of the
+        // document's line goes there.
+        let indented = index > 0
+            && (!line.is_empty() || last || holds(selection.start) || holds(selection.end));
+        let indent = if indented {
+            format!("{base}{}", restyle(&line[..own]))
+        } else {
+            String::new()
+        };
+        for (to, offset) in mapped.iter_mut().zip([selection.start, selection.end]) {
+            if holds(offset) {
+                let column = (offset - line_start).min(line.len());
+                *to = out.len()
+                    + if column >= own {
+                        indent.len() + column - own
+                    } else {
+                        base.len() + restyle(&line[..column]).len()
+                    };
+            }
+        }
+        out.push_str(&indent);
+        out.push_str(&line[own..]);
+        if !last {
+            out.push_str(eol);
+        }
+        line_start = line_end + 1;
+    }
+    (out, mapped[0]..mapped[1])
+}
+
 /// Whether `c` continues an identifier (word characters for completion).
 pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -701,6 +792,44 @@ mod tests {
             .collect();
         let session = CompletionSession::new(1, 0, items, "item");
         assert_eq!(session.len(), MAX_VISIBLE_ENTRIES);
+    }
+
+    #[test]
+    fn inserted_lines_take_the_documents_endings_and_indentation() {
+        let snippet = expand_snippet("if x {\n\t$0\n}");
+        let (text, selection) = fit_to_document(
+            &snippet.text,
+            snippet.selection,
+            "\r\n",
+            IndentStyle::Spaces,
+            4,
+            "  ",
+        );
+        assert_eq!(text, "if x {\r\n      \r\n  }");
+        assert_eq!(selection, 14..14);
+
+        // Spaces become tabs; a comment's one-space alignment stays.
+        let source = "a(\r\n  b,\n    ${1:cc},\n\n)\n/**\n * d\n */";
+        let snippet = expand_snippet(source);
+        let (text, selection) = fit_to_document(
+            &snippet.text,
+            snippet.selection,
+            "\n",
+            IndentStyle::Tabs,
+            4,
+            "\t",
+        );
+        assert_eq!(text, "a(\n\t\tb,\n\t\t\tcc,\n\n\t)\n\t/**\n\t * d\n\t */");
+        assert_eq!(&text[selection], "cc");
+
+        // Only deeply indented lines: still `tab_width` to a level.
+        let (text, _) = fit_to_document("a\n        b", 0..0, "\n", IndentStyle::Tabs, 4, "");
+        assert_eq!(text, "a\n\t\tb");
+
+        // An empty last line is indented: the rest of the line follows it.
+        let (text, _) = fit_to_document("a;\n", 0..0, "\n", IndentStyle::Spaces, 4, "    ");
+        assert_eq!(text, "a;\n    ");
+        assert_eq!(with_line_ending("a\r\nb\nc", "\r\n"), "a\r\nb\r\nc");
     }
 
     #[test]

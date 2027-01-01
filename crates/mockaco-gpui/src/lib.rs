@@ -856,6 +856,8 @@ impl EditorSurface {
     /// Replaces the surface document for host-driven load/external-change
     /// flows while preserving the current display configuration.
     pub fn replace_text(&mut self, text: impl Into<mockaco_core::Text>) {
+        // Matches of the old text mean nothing in the new one.
+        self.set_search(None);
         self.editor = EditorState::new(text);
         self.mark_full_sync();
         let snapshot = self.editor.snapshot();
@@ -1065,6 +1067,45 @@ impl EditorSurface {
             decorations.extend(search_decorations(search));
         }
         self.set_decorations(decorations);
+    }
+
+    /// Carries the search highlights through an edit, so they stay on their
+    /// text until the search runs again. A match the edit reaches into loses
+    /// its highlight. One pass over both sorted lists, as there can be very
+    /// many of each.
+    fn map_search_highlights(&mut self, changes: &mockaco_core::ChangeMap) {
+        let edits = changes.edits();
+        let (mut next, mut delta) = (0, 0isize);
+        self.decorations.retain_mut(|decoration| {
+            if !is_search_style(decoration.style.id) {
+                return true;
+            }
+            let range = decoration.range.clone();
+            while let Some(edit) = edits.get(next).filter(|edit| edit.range.end <= range.start) {
+                delta += edit.replacement.len() as isize - edit.range.len() as isize;
+                next += 1;
+            }
+            if edits
+                .get(next)
+                .is_some_and(|edit| edit.range.start < range.end)
+            {
+                return false;
+            }
+            let start = (range.start as isize + delta) as usize;
+            decoration.range = start..start + range.len();
+            true
+        });
+        self.decorations
+            .sort_by_key(|decoration| (decoration.range.start, decoration.range.end));
+    }
+
+    /// Where the current match's highlight is now.
+    #[cfg(feature = "native-wgpui")]
+    pub(crate) fn current_search_highlight(&self) -> Option<Range<usize>> {
+        self.decorations
+            .iter()
+            .find(|decoration| decoration.style.id == SEARCH_CURRENT_MATCH_STYLE_ID)
+            .map(|decoration| decoration.range.clone())
     }
 
     pub fn set_search_and_diagnostic_decorations(
@@ -1407,6 +1448,7 @@ impl EditorSurface {
         if !self.lsp_diagnostics.is_empty() {
             self.map_diagnostics(&applied.change_map);
         }
+        self.map_search_highlights(&applied.change_map);
         Ok(())
     }
 
@@ -1438,6 +1480,7 @@ impl EditorSurface {
         let mut display = self.display.clone();
         let update = display.update(&snapshot, &applied)?;
         self.display = display;
+        self.map_search_highlights(&applied.change_map);
         self.refresh_language_state(&snapshot);
         self.recompute_scroll_viewport();
         self.invalidation
@@ -1697,6 +1740,7 @@ impl EditorSurface {
     }
 
     fn rebuild_display_after_history_change(&mut self) {
+        self.set_search(None);
         self.mark_full_sync();
         let snapshot = self.editor.snapshot();
         let config = self.display.config().clone();
