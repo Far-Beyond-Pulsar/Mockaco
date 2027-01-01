@@ -379,6 +379,7 @@ impl WgpuiEditorView {
         if self.read_only || edits.is_empty() {
             return;
         }
+        let eol = self.surface.line_ending();
         let converted: Vec<Edit> = {
             let text = self.surface.document().text();
             edits
@@ -386,7 +387,8 @@ impl WgpuiEditorView {
                 .filter_map(|edit| {
                     let start = text.utf16_position_to_byte(edit.start).ok()?;
                     let end = text.utf16_position_to_byte(edit.end).ok()?;
-                    Some(Edit::replace(start..end.max(start), edit.new_text.clone()))
+                    let new_text = intel::with_line_ending(&edit.new_text, eol);
+                    Some(Edit::replace(start..end.max(start), new_text))
                 })
                 .collect()
         };
@@ -399,6 +401,7 @@ impl WgpuiEditorView {
             .apply_transaction(&transaction, Grouping::CurrentGroup)
             .is_ok()
         {
+            self.follow_change(true, cx);
             cx.emit(EditorEvent::Changed);
             cx.notify();
         }
@@ -870,6 +873,24 @@ impl WgpuiEditorView {
             let end = entry.insert_text.len();
             (entry.insert_text.clone(), end..end)
         };
+        // Further lines take this document's line ending and indentation,
+        // starting from that of the line the entry is inserted on.
+        let eol = self.surface.line_ending();
+        let (text, selection) = {
+            let document = self.surface.document();
+            let map = document.position_map();
+            let line = map.byte_to_line(anchor).unwrap_or(0);
+            let line_start = map.line_start(line).unwrap_or(anchor);
+            let indent: String = document
+                .text()
+                .chars_from(line_start)
+                .take_while(|(offset, c)| *offset < anchor && matches!(c, ' ' | '\t'))
+                .map(|(_, c)| c)
+                .collect();
+            let style = self.surface.indent_style();
+            let tab_width = self.surface.display().config().tab_width.max(1);
+            intel::fit_to_document(&text, selection, eol, style, tab_width, &indent)
+        };
 
         let mut transaction = Transaction::new().replace(anchor..caret, text);
         // Edits before the anchor (an added `use`) shift where the text lands.
@@ -878,8 +899,9 @@ impl WgpuiEditorView {
             let before_anchor =
                 edit.range.end < anchor || (edit.range.end == anchor && edit.range.start < anchor);
             if before_anchor {
-                transaction = transaction.replace(edit.range.clone(), edit.new_text.clone());
-                shift += edit.new_text.len() as isize - edit.range.len() as isize;
+                let new_text = intel::with_line_ending(&edit.new_text, eol);
+                shift += new_text.len() as isize - edit.range.len() as isize;
+                transaction = transaction.replace(edit.range.clone(), new_text);
             }
         }
 
@@ -901,6 +923,7 @@ impl WgpuiEditorView {
             )]));
         self.surface.reveal_primary_caret();
         self.retarget_from_surface();
+        self.follow_change(true, cx);
         cx.emit(EditorEvent::Changed);
         if entry.insert_text.contains('(') {
             self.request_signature(cx);

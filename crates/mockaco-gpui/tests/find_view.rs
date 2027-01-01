@@ -293,3 +293,163 @@ fn a_background_search_applies_to_the_text_it_searched() {
         Some((Some(1), 3))
     );
 }
+
+/// A document long enough to be searched off the UI thread, starting with
+/// `head`.
+fn long_text(head: &str) -> &'static str {
+    let filler = "some filler line\n".repeat(20_000);
+    Box::leak(format!("{head}{filler}").into_boxed_str())
+}
+
+fn type_text(view: &wgpui::Entity<WgpuiEditorView>, cx: &mut wgpui::VisualTestContext, text: &str) {
+    cx.update(|window, app| {
+        let handle = wgpui::Focusable::focus_handle(view.read(app), app);
+        window.focus(&handle, app);
+    });
+    cx.simulate_input(text);
+    cx.run_until_parked();
+}
+
+/// The text of each highlighted match, as the surface now places them.
+fn highlighted(
+    view: &wgpui::Entity<WgpuiEditorView>,
+    cx: &mut wgpui::VisualTestContext,
+) -> Vec<String> {
+    view.read_with(cx, |view, _| {
+        let frame = view.surface.render_frame();
+        frame
+            .decorations
+            .iter()
+            .filter(|decoration| {
+                [SEARCH_CURRENT_MATCH_STYLE_ID, SEARCH_MATCH_STYLE_ID]
+                    .contains(&decoration.style.id)
+            })
+            .map(|decoration| {
+                view.surface
+                    .document()
+                    .text()
+                    .slice(decoration.source_range.clone())
+                    .into_owned()
+            })
+            .collect()
+    })
+}
+
+const PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[test]
+fn a_long_document_is_searched_again_once_typing_pauses() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, long_text("one two\none\n"));
+    view.update(cx, |view, cx| view.find("one", true, cx));
+    view.update(cx, |view, cx| view.go_to(0, 0, cx));
+
+    type_text(&view, cx, "one ");
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(0), 2)),
+        "not searched yet"
+    );
+    assert!(view.read_with(cx, |view, _| view.is_searching()));
+    assert_eq!(
+        highlighted(&view, cx),
+        ["one", "one"],
+        "moved with the text"
+    );
+    assert_eq!(selection(&view, cx), 4..4);
+
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.is_searching()));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(1), 3)),
+        "the current match is still the same one"
+    );
+    assert_eq!(selection(&view, cx), 4..4, "the caret stays");
+
+    // Typing inside a match drops its highlight at once.
+    view.update(cx, |view, cx| view.go_to(1, 1, cx));
+    type_text(&view, cx, "x");
+    assert_eq!(highlighted(&view, cx), ["one", "one"]);
+}
+
+#[test]
+fn next_and_replace_act_on_the_current_text_of_a_long_document() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, long_text("one\none\n"));
+    view.update(cx, |view, cx| view.find("one", true, cx));
+    view.update(cx, |view, cx| view.go_to(0, 0, cx));
+    type_text(&view, cx, "ab ");
+
+    assert_eq!(view.update(cx, |view, cx| view.find_next(cx)), Some((1, 2)));
+    assert_eq!(selection(&view, cx), 7..10);
+
+    view.update(cx, |view, cx| view.go_to(0, 0, cx));
+    type_text(&view, cx, "one ");
+    assert_eq!(view.update(cx, |view, cx| view.replace_all("1", cx)), 3);
+    assert!(view.read_with(cx, |view, _| view.text().starts_with("1 ab 1\n1\n")));
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((None, 0))
+    );
+}
+
+#[test]
+fn a_replaced_or_undone_document_is_searched_again() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, "one\n");
+    view.update(cx, |view, cx| view.find("one", true, cx));
+    // A new document starts at the same version as the old one.
+    view.update(cx, |view, cx| view.replace_text("x one one", cx));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(0), 2))
+    );
+
+    view.update(cx, |view, cx| {
+        view.replace_text(long_text("one one one\n"), cx)
+    });
+    assert_eq!(highlighted(&view, cx), Vec::<String>::new());
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(0), 3))
+    );
+
+    view.update(cx, |view, cx| view.go_to(0, 0, cx));
+    type_text(&view, cx, "one ");
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    view.update(cx, |view, cx| view.undo(cx));
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status())
+            .map(|(_, count)| count),
+        Some(3)
+    );
+}
+
+#[test]
+fn editing_while_a_new_search_is_under_way_leaves_the_caret() {
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, long_text("one\n"));
+    cx.update(|window, app| {
+        let handle = wgpui::Focusable::focus_handle(view.read(app), app);
+        window.focus(&handle, app);
+    });
+    view.update(cx, |view, cx| {
+        view.find_query_in_background(mockaco_core::SearchQuery::new("filler"), cx)
+    });
+    cx.simulate_input("ab");
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert_eq!(
+        view.read_with(cx, |view, _| view.find_status()),
+        Some((Some(0), 20_000))
+    );
+    assert_eq!(selection(&view, cx), 2..2);
+}

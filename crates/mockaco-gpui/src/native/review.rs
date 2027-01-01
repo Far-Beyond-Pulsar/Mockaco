@@ -223,6 +223,7 @@ impl WgpuiEditorView {
             .apply_transaction(&transaction, Grouping::Separate)
             .is_ok();
         if applied {
+            self.follow_change(true, cx);
             cx.emit(EditorEvent::Changed);
         }
         applied

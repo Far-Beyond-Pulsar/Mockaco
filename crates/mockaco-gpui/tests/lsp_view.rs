@@ -244,3 +244,41 @@ fn server_registered_triggers_open_completion() {
     // Without the registration the same character does nothing.
     assert_eq!(requested_after_typing(&["'"], "x"), None);
 }
+
+#[test]
+fn an_accepted_snippet_follows_the_documents_line_endings_and_indentation() {
+    use mockaco_gpui::intel::{CompletionEntry, TextEdit};
+    let mut cx = TestAppContext::single();
+    let (view, cx) = view_with(&mut cx, "fn a() {\r\n\tb();\r\n\t\r\n}\r\n");
+    let mut events = cx.events::<EditorEvent, _>(&view);
+    view.update(cx, |view, cx| view.go_to(2, 1, cx));
+    cx.simulate_input("i");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    let request = loop {
+        match events.try_recv() {
+            Ok(EditorEvent::CompletionRequested { request, .. }) => break request,
+            Ok(_) => continue,
+            Err(_) => panic!("no completion request"),
+        }
+    };
+    let mut entry = CompletionEntry::new("if");
+    entry.insert_text = "if ${1:x} {\n    $0\n}".to_owned();
+    entry.is_snippet = true;
+    entry.additional_edits = vec![TextEdit {
+        range: 0..0,
+        new_text: "use a;\n".to_owned(),
+    }];
+    view.update(cx, |view, cx| {
+        view.show_completions(request.id, vec![entry], cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    view.read_with(cx, |view, _| {
+        let text = view.text();
+        assert_eq!(text, "use a;\r\nfn a() {\r\n\tb();\r\n\tif x {\r\n\t\t\r\n\t}\r\n}\r\n");
+        let selection = view.surface.editor().selections().primary().unwrap();
+        assert_eq!(&text[selection.ordered_range()], "x");
+    });
+}

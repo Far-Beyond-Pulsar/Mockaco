@@ -467,17 +467,19 @@ impl NormalizedText {
     }
 
     fn source_start(&self, offset: usize) -> Option<usize> {
-        self.spans
-            .iter()
-            .find(|(normalized, _)| normalized.start == offset)
-            .map(|(_, source)| source.start)
+        let index = self
+            .spans
+            .binary_search_by_key(&offset, |(normalized, _)| normalized.start)
+            .ok()?;
+        Some(self.spans[index].1.start)
     }
 
     fn source_end(&self, offset: usize) -> Option<usize> {
-        self.spans
-            .iter()
-            .find(|(normalized, _)| normalized.end == offset)
-            .map(|(_, source)| source.end)
+        let index = self
+            .spans
+            .binary_search_by_key(&offset, |(normalized, _)| normalized.end)
+            .ok()?;
+        Some(self.spans[index].1.end)
     }
 }
 
