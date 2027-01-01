@@ -7,7 +7,7 @@
 //! else. All painting goes through one canvas-style element so text, caret,
 //! selection and hit testing share a single set of measured metrics.
 
-type MinimapKey = (u64, u64, u64, &'static str);
+type MinimapKey = (u64, u64, u64, &'static str, Option<usize>);
 
 use crate::chrome::{
     self, layout_row_text, MinimapBuffer, MinimapLayout, MinimapRun, MinimapTone, RowText,
@@ -59,6 +59,10 @@ const MINIMAP_PADDING: f32 = 8.0;
 const MINIMAP_MIN_EDITOR_WIDTH: f32 = 480.0;
 /// Lines scrolled per mouse-wheel notch.
 const WHEEL_LINES: f32 = 3.0;
+/// Documents above this size are rewrapped once a resize pauses, not on
+/// every width passed on the way: the layout is of the whole document.
+const LIVE_REWRAP_BYTES: usize = 1_000_000;
+const REWRAP_PAUSE: Duration = Duration::from_millis(200);
 /// Extra columns of horizontal range matching the surface's scroll slack.
 const COLUMN_SLACK: usize = 6;
 
@@ -173,6 +177,9 @@ pub struct WgpuiEditorView {
     drag: Drag,
     hover: Region,
     show_minimap: bool,
+    word_wrap: bool,
+    /// A new wrap column waiting for the width to stop changing.
+    rewrap_wait: Option<(usize, Instant)>,
     line_backgrounds: HashMap<usize, SurfaceColor>,
     /// Host views shown in reserved block rows, by block id.
     block_views: HashMap<u64, AnyView>,
@@ -239,6 +246,8 @@ impl WgpuiEditorView {
             drag: Drag::None,
             hover: Region::None,
             show_minimap: true,
+            word_wrap: false,
+            rewrap_wait: None,
             line_backgrounds: HashMap::new(),
             block_views: HashMap::new(),
             review: None,
@@ -294,6 +303,19 @@ impl WgpuiEditorView {
     pub fn set_show_minimap(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_minimap = show;
         cx.notify();
+    }
+
+    /// Wraps long lines at the width of the view.
+    pub fn set_word_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
+        self.word_wrap = wrap;
+        if wrap {
+            self.x_scroll.jump_to(0.0);
+        }
+        cx.notify();
+    }
+
+    pub fn word_wrap(&self) -> bool {
+        self.word_wrap
     }
 
     pub fn set_fold_controls_always_visible(&mut self, always: bool, cx: &mut Context<Self>) {
@@ -550,6 +572,22 @@ impl WgpuiEditorView {
             }),
             cx,
         );
+    }
+
+    /// Runs a command that has no key here, such as the line commands.
+    pub fn run_command(&mut self, command: EditCommand, cx: &mut Context<Self>) {
+        self.route(InputEvent::Command(command), cx);
+    }
+
+    /// The brackets and quotes of the document's language.
+    pub fn set_pair_rules(&mut self, rules: crate::PairRules, cx: &mut Context<Self>) {
+        self.surface.set_pair_rules(rules);
+        cx.notify();
+    }
+
+    /// Whether opening brackets and quotes are closed as they are typed.
+    pub fn set_auto_close(&mut self, auto_close: bool) {
+        self.surface.set_auto_close(auto_close);
     }
 
     pub fn unfold_all(&mut self, cx: &mut Context<Self>) {
@@ -1037,7 +1075,7 @@ impl WgpuiEditorView {
         let code_width = (code_right - text_left - 4.0).max(self.char_width);
         let content_width =
             (self.surface.display().max_display_width() + COLUMN_SLACK) as f32 * self.char_width;
-        let hbar_height = if content_width > code_width + 0.5 {
+        let hbar_height = if !self.word_wrap && content_width > code_width + 0.5 {
             HBAR_HEIGHT
         } else {
             0.0
@@ -1090,6 +1128,20 @@ impl WgpuiEditorView {
         }
         self.layout = layout;
 
+        // One column is left for the caret at the end of a row.
+        let columns = ((layout.code_right - layout.text_left - 4.0) / self.char_width).floor();
+        let wrap = self
+            .word_wrap
+            .then(|| (columns as usize).saturating_sub(1).max(1));
+        let resizing = self.resizing_wrap(wrap);
+        let wrap = if resizing {
+            self.surface.wrap_width()
+        } else {
+            wrap
+        };
+        let top_row = self.surface.scroll().top_row;
+        let rewrapped = self.surface.set_wrap_width(wrap);
+
         let scroll = self.surface.scroll();
         self.y_scroll.set_max(
             scroll.content_rows.saturating_sub(scroll.viewport_rows) as f32 * self.line_height,
@@ -1098,6 +1150,11 @@ impl WgpuiEditorView {
             scroll.content_columns.saturating_sub(scroll.viewport_columns) as f32
                 * self.char_width,
         );
+
+        if rewrapped && top_row != scroll.top_row {
+            self.y_scroll
+                .jump_to(scroll.top_row as f32 * self.line_height);
+        }
 
         let now = Instant::now();
         let dt = self
@@ -1114,7 +1171,26 @@ impl WgpuiEditorView {
         // is ready, and keep frames coming while it is still working.
         self.surface.poll_language();
         self.refresh_minimap_buffer();
-        animating || self.surface.language_pending()
+        animating || resizing || self.surface.language_pending()
+    }
+
+    /// Whether the wrap column of a large document is still moving.
+    fn resizing_wrap(&mut self, wanted: Option<usize>) -> bool {
+        let (Some(wanted), Some(current)) = (wanted, self.surface.wrap_width()) else {
+            self.rewrap_wait = None;
+            return false;
+        };
+        if wanted == current || self.surface.document().text().len() <= LIVE_REWRAP_BYTES {
+            self.rewrap_wait = None;
+            return false;
+        }
+        match self.rewrap_wait {
+            Some((column, since)) if column == wanted => since.elapsed() < REWRAP_PAUSE,
+            _ => {
+                self.rewrap_wait = Some((wanted, Instant::now()));
+                true
+            }
+        }
     }
 
     /// Whole rows/columns of the animated position drive the surface; the
@@ -1165,6 +1241,12 @@ impl WgpuiEditorView {
                 | EditCommand::Newline
                 | EditCommand::Tab
                 | EditCommand::Outdent
+                | EditCommand::ToggleLineComment
+                | EditCommand::MoveLineUp
+                | EditCommand::MoveLineDown
+                | EditCommand::CopyLineUp
+                | EditCommand::CopyLineDown
+                | EditCommand::DeleteLine
         )
     }
 
@@ -1172,6 +1254,7 @@ impl WgpuiEditorView {
         if self.read_only {
             let blocked = match &event {
                 InputEvent::Text(_) | InputEvent::Paste(_) | InputEvent::Ime(_) => true,
+                InputEvent::Command(command) => Self::is_edit(command),
                 InputEvent::Key(key) => InputRouter::translate_key(key)
                     .ok()
                     .flatten()
@@ -1184,7 +1267,10 @@ impl WgpuiEditorView {
         }
         let keyboard = matches!(
             event,
-            InputEvent::Key(_) | InputEvent::Text(_) | InputEvent::Paste(_)
+            InputEvent::Key(_)
+                | InputEvent::Text(_)
+                | InputEvent::Paste(_)
+                | InputEvent::Command(_)
         );
         if keyboard {
             self.sync_surface_to_target();
@@ -1703,13 +1789,18 @@ impl WgpuiEditorView {
         let snapshot = self.surface.document();
         let text = snapshot.text();
         let comment = self.surface.language().line_comment();
+        let wrapped = self.surface.wrap_width().is_some();
         display
             .rows_in(rows.clone())
             .into_iter()
             .zip(rows)
-            .filter(|(row, _)| !row.continuation)
+            .filter(|(row, _)| row.block.is_none())
             .filter_map(|(row, index)| {
-                let end = text.line_end(row.buffer_line).ok()?;
+                let end = if wrapped {
+                    row.end_byte
+                } else {
+                    text.line_end(row.buffer_line).ok()?
+                };
                 let source: String = text
                     .chars_from(row.start_byte)
                     .take_while(|(offset, _)| *offset < end)
@@ -1738,6 +1829,7 @@ impl WgpuiEditorView {
             folds.finish(),
             self.theme_revision,
             self.surface.language().id(),
+            self.surface.wrap_width(),
         )
     }
 
@@ -2165,7 +2257,13 @@ fn paint_editor(data: &PaintData, bounds: Bounds<Pixels>, window: &mut Window, c
                     origin.y + px(y),
                 ),
             );
-            if row.folded {
+            // The fold's mark follows the last row of a wrapped line.
+            let last_of_line = data
+                .frame
+                .rows
+                .get(index + 1)
+                .is_none_or(|next| next.buffer_line != row.buffer_line || next.block.is_some());
+            if row.folded && last_of_line {
                 let width = chrome::display_width(&row.text, data.tab_width) as f32 * cw;
                 let x = layout.text_left + width - hpx + 6.0;
                 let chip = rect(origin, x, y + lh * 0.5 - 6.0, 24.0, 12.0);
@@ -2238,6 +2336,23 @@ fn paint_row_overlays(
             ),
             hsla(color),
         ));
+    }
+    for bracket in data
+        .frame
+        .bracket_matches
+        .iter()
+        .filter(|bracket| bracket.display_row == row.display_row)
+    {
+        let x = layout.text_left + bracket.x - hpx;
+        let color = hsla(with_alpha(theme.foreground, 150));
+        for (dx, dy, width, height) in [
+            (0.0, 0.0, bracket.width, 1.0),
+            (0.0, bracket.height - 1.0, bracket.width, 1.0),
+            (0.0, 0.0, 1.0, bracket.height),
+            (bracket.width - 1.0, 0.0, 1.0, bracket.height),
+        ] {
+            window.paint_quad(fill(rect(origin, x + dx, y + dy, width, height), color));
+        }
     }
     for decoration in data
         .frame

@@ -1215,8 +1215,22 @@ fn layout_line(
             truncated,
         }];
     };
+    // Most lines fit: one pass and no break to look for.
+    if text.len() <= config.max_line_scan_bytes {
+        let (width, _) = measure_width(text, 0, text.len(), config.tab_width, usize::MAX);
+        if width <= config.width {
+            return vec![Segment {
+                start: base,
+                end: base + text.len(),
+                width,
+                truncated: false,
+            }];
+        }
+    }
     let mut segments = Vec::new();
     let mut segment_start = 0;
+    // The byte after the last blank of the segment: where a word starts.
+    let mut word_start = 0;
     let mut width = 0;
     let mut scanned: usize = 0;
     let mut chars = text.char_indices().peekable();
@@ -1234,14 +1248,38 @@ fn layout_line(
         }
         let character_width = display_char_width(character, width, config.tab_width);
         if width > 0 && width.saturating_add(character_width) > config.width {
+            // Break between words, unless one word fills the row or the
+            // character itself is a blank that ends it.
+            let cut = if word_start > segment_start && !character.is_whitespace() {
+                word_start
+            } else {
+                offset
+            };
+            let measure = |range: Range<usize>| {
+                measure_width(text, range.start, range.end, config.tab_width, usize::MAX).0
+            };
             segments.push(Segment {
                 start: base + segment_start,
-                end: base + offset,
-                width,
+                end: base + cut,
+                width: measure(segment_start..cut),
                 truncated: false,
             });
-            segment_start = offset;
-            width = 0;
+            segment_start = cut;
+            width = measure(cut..offset);
+            // The carried word may leave no room for this character.
+            if width > 0
+                && width + display_char_width(character, width, config.tab_width) > config.width
+                && segments.len() < config.max_segments_per_line
+            {
+                segments.push(Segment {
+                    start: base + segment_start,
+                    end: base + offset,
+                    width,
+                    truncated: false,
+                });
+                segment_start = offset;
+                width = 0;
+            }
             if segments.len() >= config.max_segments_per_line {
                 segments.push(Segment {
                     start: base + segment_start,
@@ -1253,6 +1291,9 @@ fn layout_line(
             }
         }
         width = width.saturating_add(display_char_width(character, width, config.tab_width));
+        if character.is_whitespace() {
+            word_start = next;
+        }
         if chars.peek().is_none() {
             segments.push(Segment {
                 start: base + segment_start,
