@@ -18,7 +18,7 @@ use mockaco_language::{
     Theme, TokenKind, TokenStyle,
 };
 pub use mockaco_renderer::BlockPlacement;
-use mockaco_renderer::{
+use mockaco_renderer::{WrapConfig, 
     diagnostic_decorations, search_decorations, Decoration, DisplayMap, DisplayMapError,
     DIAGNOSTIC_ERROR_STYLE_ID, DIAGNOSTIC_HINT_STYLE_ID, DIAGNOSTIC_INFO_STYLE_ID,
     DIAGNOSTIC_WARNING_STYLE_ID, SEARCH_CURRENT_MATCH_STYLE_ID, SEARCH_MATCH_STYLE_ID,
@@ -31,6 +31,9 @@ pub mod chrome;
 pub mod intel;
 pub mod markdown;
 mod language_worker;
+mod line_commands;
+mod pairs;
+pub use pairs::PairRules;
 use language_worker::{LanguageWorker, Outcome, Provider};
 #[cfg(feature = "native-wgpui")]
 pub mod native;
@@ -431,6 +434,8 @@ pub struct RenderFrame {
     pub carets: Vec<CaretGeometry>,
     pub decorations: Vec<ProjectedDecoration>,
     pub decoration_geometry: Vec<DecorationGeometry>,
+    /// The bracket at the caret and its partner, when shown.
+    pub bracket_matches: Vec<DecorationGeometry>,
     pub theme: SurfaceTheme,
     pub invalidation_revision: u64,
 }
@@ -514,6 +519,8 @@ pub enum InputEvent {
     Mouse(MouseEvent),
     Scroll { vertical: isize, horizontal: isize },
     Ime(ImeEvent),
+    /// A command without a key of its own, sent by the host.
+    Command(EditCommand),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,6 +556,13 @@ pub enum EditCommand {
     Tab,
     Outdent,
     CancelComposition,
+    /// Comments the touched lines, or uncomments them.
+    ToggleLineComment,
+    MoveLineUp,
+    MoveLineDown,
+    CopyLineUp,
+    CopyLineDown,
+    DeleteLine,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -689,6 +703,14 @@ pub struct EditorSurface {
     theme: SurfaceTheme,
     decorations: Vec<Decoration>,
     invalidation: InvalidationState,
+    /// The host's pairs for the language.
+    pair_rules: PairRules,
+    auto_close: bool,
+    /// Where closing characters the editor inserted are, so typing them
+    /// steps over them.
+    auto_closers: Vec<usize>,
+    /// The last partner search: `(document version, caret, result)`.
+    bracket_match: std::cell::Cell<Option<(u64, usize, Option<(usize, usize)>)>>,
     /// Edits since the host last called [`Self::take_pending_sync`].
     text_changes: Vec<TextChange>,
     /// Language-server diagnostics, kept in step with edits.
@@ -758,6 +780,10 @@ impl EditorSurface {
             decorations: Vec::new(),
             invalidation: InvalidationState::default(),
             text_changes: Vec::new(),
+            pair_rules: PairRules::default(),
+            auto_close: true,
+            auto_closers: Vec::new(),
+            bracket_match: Default::default(),
             lsp_diagnostics: Vec::new(),
             full_sync: false,
         };
@@ -858,6 +884,8 @@ impl EditorSurface {
     pub fn replace_text(&mut self, text: impl Into<mockaco_core::Text>) {
         // Matches of the old text mean nothing in the new one.
         self.set_search(None);
+        self.auto_closers.clear();
+        self.bracket_match.set(None);
         self.editor = EditorState::new(text);
         self.mark_full_sync();
         let snapshot = self.editor.snapshot();
@@ -868,6 +896,62 @@ impl EditorSurface {
         self.refresh_language_state(&snapshot);
         self.recompute_scroll_viewport();
         self.invalidation.push(InvalidationKind::Document, None);
+    }
+
+    /// Wraps lines at `columns`, or not at all with `None`. The layout of
+    /// the whole document is redone, and the row that was at the top stays
+    /// there.
+    pub fn set_wrap_width(&mut self, columns: Option<usize>) -> bool {
+        let config = self.display.config().clone();
+        if config.wrap.as_ref().map(|wrap| wrap.width) == columns {
+            return false;
+        }
+        let top = self.display.row(self.scroll.top_row).map(|row| row.start_byte);
+        let wrap = columns.map(|columns| WrapConfig::new(columns).tab_width(config.tab_width));
+        let snapshot = self.editor.snapshot();
+        let mut display = DisplayMap::with_folds(
+            &snapshot,
+            config.with_wrap(wrap),
+            self.display.folds().clone(),
+        );
+        display.set_blocks(self.display.blocks().to_vec());
+        self.display = display;
+        self.recompute_scroll_viewport();
+        if let Some(point) =
+            top.and_then(|byte| self.display.buffer_to_display(byte, Affinity::After).ok())
+        {
+            let column = if columns.is_some() {
+                0
+            } else {
+                self.scroll.horizontal_columns
+            };
+            self.scroll.scroll_to(point.row, column);
+        }
+        self.ensure_language_state_for_viewport();
+        self.invalidation.push(InvalidationKind::Geometry, None);
+        true
+    }
+
+    /// The column lines wrap at, when they do.
+    pub fn wrap_width(&self) -> Option<usize> {
+        self.display.config().wrap.as_ref().map(|wrap| wrap.width)
+    }
+
+    /// `byte`, which was found on display row `row`, kept on that row: the
+    /// end of a wrapped row is also the start of the next, where a caret
+    /// would be drawn.
+    fn keep_on_row(&self, row: usize, byte: usize) -> usize {
+        let Some(current) = self.display.row(row) else {
+            return byte;
+        };
+        let wraps = self.display.row(row + 1).is_some_and(|next| {
+            next.buffer_line == current.buffer_line && next.block.is_none() && next.continuation
+        });
+        if wraps && byte == current.end_byte && byte > current.start_byte {
+            previous_boundary(self.editor.document().text(), byte)
+        } else {
+            byte
+        }
     }
 
     /// Applies an undo, updating the display, highlighting and language
@@ -1449,6 +1533,7 @@ impl EditorSurface {
             self.map_diagnostics(&applied.change_map);
         }
         self.map_search_highlights(&applied.change_map);
+        self.map_auto_closers(&applied.change_map);
         Ok(())
     }
 
@@ -1566,7 +1651,7 @@ impl EditorSurface {
                     truncated: row.truncated,
                     active: row.block.is_none()
                         && active_buffer_line == Some(row.buffer_line),
-                    indent_guides: if row.block.is_some() {
+                    indent_guides: if row.block.is_some() || row.continuation {
                         Vec::new()
                     } else {
                         indent_guides_for_line(
@@ -1600,6 +1685,7 @@ impl EditorSurface {
         let gutter = self
             .display
             .gutter_for_display_range(GUTTER_MIN_DIGITS, render_range.clone());
+        let bracket_matches = self.bracket_geometry(&render_range);
         let selections = self.selection_geometry(&render_range);
         let carets = self.caret_geometry(&render_range);
         let decorations: Vec<ProjectedDecoration> = self
@@ -1632,6 +1718,7 @@ impl EditorSurface {
             carets,
             decorations,
             decoration_geometry,
+            bracket_matches,
             theme: self.theme.clone(),
             invalidation_revision: self.invalidation.revision(),
         }
@@ -1671,6 +1758,49 @@ impl EditorSurface {
                         source_range: projection.source_range,
                     })
             })
+            .collect()
+    }
+
+    fn bracket_geometry(&self, visible: &Range<usize>) -> Vec<DecorationGeometry> {
+        let Some((first, second)) = self.matching_bracket() else {
+            return Vec::new();
+        };
+        let mut ranges = [first, second].map(|at| Decoration::new(at..at + 1, 0));
+        ranges.sort_by_key(|decoration| decoration.range.start);
+        // One at a time: the projection wants non-overlapping, sorted ranges,
+        // and brackets are one byte each or longer.
+        ranges
+            .iter_mut()
+            .flat_map(|decoration| {
+                let at = decoration.range.start;
+                let len = self
+                    .display
+                    .snapshot()
+                    .text()
+                    .char_at(at)
+                    .map_or(1, char::len_utf8);
+                decoration.range.end = at + len;
+                self.display.project_decorations_in_display_range(
+                    std::slice::from_ref(decoration),
+                    visible.clone(),
+                )
+            })
+            .map(|projection| DecorationGeometry {
+                display_row: projection.display_row,
+                x: projection.start_column as f32 * self.geometry.character_width,
+                width: projection
+                    .end_column
+                    .saturating_sub(projection.start_column) as f32
+                    * self.geometry.character_width,
+                y: display_y(
+                    projection.display_row,
+                    self.scroll.top_row,
+                    self.geometry.line_height,
+                ),
+                height: self.geometry.line_height,
+                style: projection.style,
+            })
+            .filter(|geometry| geometry.width > 0.0)
             .collect()
     }
 
@@ -1732,9 +1862,15 @@ impl EditorSurface {
         self.scroll.set_viewport(rows, columns);
         // Like VS Code's `scrollBeyondLastLine`, the final line can scroll up
         // to the top edge: reserve (viewport - 1) presentation-only rows.
+        // Wrapped lines never scroll sideways.
+        let content_columns = if self.display.config().wrap.is_some() {
+            columns.max(1)
+        } else {
+            self.display.max_display_width() + HORIZONTAL_SCROLL_SLACK
+        };
         self.scroll.set_content_with_bottom_padding(
             self.display.row_count(),
-            self.display.max_display_width() + HORIZONTAL_SCROLL_SLACK,
+            content_columns,
             rows.saturating_sub(1),
         );
     }
@@ -1885,6 +2021,8 @@ impl EditorSurface {
             );
         }
         self.language_coverage = Some((version, range));
+        // Brackets in strings and comments are told apart by the tokens.
+        self.bracket_match.set(None);
         if self
             .language_requested
             .as_ref()
@@ -2255,7 +2393,11 @@ impl InputRouter {
             self.typing = false;
         }
         let mut outcome = match event {
-            InputEvent::Text(text) => self.apply_command(surface, EditCommand::InsertText(text)),
+            InputEvent::Text(text) => match self.type_pair(surface, &text)? {
+                Some(outcome) => Ok(outcome),
+                None => self.apply_command(surface, EditCommand::InsertText(text)),
+            },
+            InputEvent::Command(command) => self.apply_command(surface, command),
             InputEvent::Paste(text) => self.apply_command(surface, EditCommand::Paste(text)),
             InputEvent::Key(event) => {
                 match Self::translate_key(&event).map_err(SurfaceError::Input)? {
@@ -2625,6 +2767,12 @@ impl InputRouter {
                 self.insert_text(surface, text)
             }
             EditCommand::Newline => self.newline(surface),
+            EditCommand::ToggleLineComment => self.toggle_line_comment(surface),
+            EditCommand::MoveLineUp => self.move_lines(surface, true),
+            EditCommand::MoveLineDown => self.move_lines(surface, false),
+            EditCommand::CopyLineUp => self.duplicate_lines(surface, true),
+            EditCommand::CopyLineDown => self.duplicate_lines(surface, false),
+            EditCommand::DeleteLine => self.delete_lines(surface),
             EditCommand::Tab => self.indent(surface),
             EditCommand::Outdent => self.outdent(surface),
             EditCommand::SelectAll => {
@@ -2779,6 +2927,9 @@ impl InputRouter {
                 return Some(range);
             }
             if backward {
+                if let Some(pair) = surface.empty_pair_at(selection.head) {
+                    return Some(pair);
+                }
                 let start = previous_boundary(text, selection.head);
                 (start != selection.head).then_some(start..selection.head)
             } else {
@@ -2930,7 +3081,7 @@ impl InputRouter {
                     },
                     Affinity::After,
                 )
-                .map(|point| point.byte_offset)
+                .map(|point| surface.keep_on_row(row, point.byte_offset))
                 .unwrap_or(selection.head);
             moved.push(if extend {
                 Selection::range(selection.anchor, target)
@@ -2977,7 +3128,7 @@ impl InputRouter {
                                 Affinity::After,
                             )
                             .ok()
-                            .map(|mapped| mapped.byte_offset)
+                            .map(|mapped| surface.keep_on_row(point.row, mapped.byte_offset))
                     })
                     .unwrap_or_else(|| {
                         let line = position_map.byte_to_line(selection.head).unwrap_or(0);
@@ -3212,7 +3363,7 @@ fn mouse_to_byte(surface: &EditorSurface, x: f32, y: f32) -> Result<usize, Surfa
     surface
         .display
         .display_to_buffer(DisplayPoint { row, column }, Affinity::Before)
-        .map(|point| point.byte_offset)
+        .map(|point| surface.keep_on_row(row, point.byte_offset))
         .map_err(SurfaceError::Display)
 }
 
@@ -3256,7 +3407,7 @@ fn indent_guides_for_line(text: &mockaco_core::Text, start: usize, end: usize, t
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mockaco_renderer::{DisplayConfig, WrapConfig};
+    use mockaco_renderer::DisplayConfig;
 
     fn surface(text: &str) -> EditorSurface {
         EditorSurface::new(text, DisplayConfig::wrapped(20), SurfaceGeometry::default())
@@ -4125,6 +4276,45 @@ mod tests {
         assert_eq!(skip_block_rows(surface.display(), 0, true), 0);
         surface.set_blocks([]);
         assert!(surface.block_rect(9).is_none());
+        assert_eq!(surface.display().row_count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+    use mockaco_renderer::DisplayConfig;
+
+    #[test]
+    fn rewraps_at_words_and_keeps_the_caret_on_its_row() {
+        let mut surface = EditorSurface::with_language(
+            "alpha beta gamma\nx\n",
+            DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+            Language::Plain,
+        );
+        assert!(surface.set_wrap_width(Some(8)));
+        assert!(!surface.set_wrap_width(Some(8)));
+        let rows: Vec<String> = surface
+            .render_frame()
+            .rows
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(rows[..4], ["alpha ", "beta ", "gamma", "x"]);
+        let mut router = InputRouter::default();
+        let mut press = |surface: &mut EditorSurface, key: Key| {
+            let modifiers = KeyModifiers::default();
+            router
+                .route(surface, InputEvent::Key(KeyEvent { key, modifiers }))
+                .unwrap();
+            surface.editor().selections().primary().unwrap().head
+        };
+        // End stays on the row, before the blank it broke at.
+        assert_eq!(press(&mut surface, Key::End), 5);
+        assert_eq!(press(&mut surface, Key::Down), 10);
+        assert_eq!(press(&mut surface, Key::Home), 6);
+        assert!(surface.set_wrap_width(None));
         assert_eq!(surface.display().row_count(), 3);
     }
 }
