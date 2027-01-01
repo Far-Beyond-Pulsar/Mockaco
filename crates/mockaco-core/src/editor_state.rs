@@ -1,5 +1,5 @@
 use crate::{
-    AppliedTransaction, Document, DocumentSnapshot, Grouping, HistoryAction, HistoryStep,
+    Affinity, AppliedTransaction, Document, DocumentSnapshot, Grouping, HistoryAction, HistoryStep,
     Selection, SelectionSet, Transaction, TransactionError, UndoHistory,
 };
 use std::fmt;
@@ -132,6 +132,60 @@ impl EditorState {
         let applied = self.document.apply(transaction)?;
         self.selections = self.selections.map(&applied.change_map);
         let after = self.document.snapshot();
+        self.undo.record_step(
+            before,
+            after,
+            before_selections,
+            self.selections.clone(),
+            HistoryStep {
+                forward: transaction.clone(),
+                inverse: applied.inverse.clone(),
+            },
+            grouping,
+        );
+        Ok(applied)
+    }
+
+    /// Applies an edit the user did not make at the caret (tidying or
+    /// reformatting a file on save): carets do not follow inserted text, and
+    /// one inside replaced text keeps its line and column instead of jumping
+    /// to the start of the replacement.
+    pub fn apply_keeping_carets(
+        &mut self,
+        transaction: &Transaction,
+        grouping: Grouping,
+    ) -> Result<crate::AppliedTransaction, TransactionError> {
+        let before = self.document.snapshot();
+        let before_selections = self.selections.clone();
+        let applied = self.document.apply(transaction)?;
+        let after = self.document.snapshot();
+        let keep = |offset: usize| {
+            let replaced = transaction
+                .edits()
+                .iter()
+                .any(|edit| edit.range.start < offset && offset < edit.range.end);
+            let old = before.text();
+            let at_line_and_column = || {
+                let line = old.byte_to_line(offset).ok()?;
+                let start = old.line_start(line).ok()?;
+                let column = old.slice(start..offset).chars().count();
+                let new = after.text();
+                let line = line.min(new.line_count().saturating_sub(1));
+                let content = new.line(line).ok()?;
+                let bytes: usize = content.chars().take(column).map(char::len_utf8).sum();
+                Some(new.line_start(line).ok()? + bytes)
+            };
+            replaced
+                .then(at_line_and_column)
+                .flatten()
+                .unwrap_or_else(|| applied.change_map.map_offset(offset, Affinity::Before))
+        };
+        self.selections = SelectionSet::new(
+            before_selections
+                .selections()
+                .iter()
+                .map(|selection| Selection::range(keep(selection.anchor), keep(selection.head))),
+        );
         self.undo.record_step(
             before,
             after,

@@ -178,6 +178,8 @@ pub struct WgpuiEditorView {
     hover: Region,
     show_minimap: bool,
     word_wrap: bool,
+    /// The column a thin line is drawn after; 0 for none.
+    ruler: usize,
     /// A new wrap column waiting for the width to stop changing.
     rewrap_wait: Option<(usize, Instant)>,
     line_backgrounds: HashMap<usize, SurfaceColor>,
@@ -247,6 +249,7 @@ impl WgpuiEditorView {
             hover: Region::None,
             show_minimap: true,
             word_wrap: false,
+            ruler: 0,
             rewrap_wait: None,
             line_backgrounds: HashMap::new(),
             block_views: HashMap::new(),
@@ -316,6 +319,19 @@ impl WgpuiEditorView {
 
     pub fn word_wrap(&self) -> bool {
         self.word_wrap
+    }
+
+    /// Draws a thin line where column `column` ends; 0 draws none. It only
+    /// marks the width: nothing wraps there.
+    pub fn set_ruler(&mut self, column: usize, cx: &mut Context<Self>) {
+        if self.ruler != column {
+            self.ruler = column;
+            cx.notify();
+        }
+    }
+
+    pub fn ruler(&self) -> usize {
+        self.ruler
     }
 
     pub fn set_fold_controls_always_visible(&mut self, always: bool, cx: &mut Context<Self>) {
@@ -1886,6 +1902,7 @@ impl WgpuiEditorView {
             font_size: self.font_size,
             font: self.editor_font(),
             tab_width,
+            ruler: self.ruler,
             rem_x,
             rem_y,
             first_column: scroll.horizontal_columns,
@@ -1913,6 +1930,7 @@ struct PaintData {
     font_size: f32,
     font: Font,
     tab_width: usize,
+    ruler: usize,
     rem_x: f32,
     rem_y: f32,
     first_column: usize,
@@ -2217,6 +2235,14 @@ fn paint_editor(data: &PaintData, bounds: Bounds<Pixels>, window: &mut Window, c
     // Code region: line backgrounds, guides, selections, decorations, text,
     // fold placeholders and carets, row by row.
     window.with_content_mask(mask(code_clip), |window| {
+        if data.ruler > 0 {
+            // Under the text, so it never hides a character.
+            let x = layout.text_left + data.ruler as f32 * cw - hpx;
+            window.paint_quad(fill(
+                rect(origin, x, 0.0, 1.0, layout.viewport_height),
+                hsla(with_alpha(theme.foreground, 45)),
+            ));
+        }
         for (index, row) in data.frame.rows.iter().enumerate() {
             let y = row.y - data.rem_y;
             if y + lh < 0.0 || y > layout.viewport_height {
