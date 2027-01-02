@@ -952,6 +952,9 @@ impl EditorSurface {
         self.auto_closers.clear();
         self.bracket_match.set(None);
         self.editor = EditorState::new(text);
+        // Versions start over, so a worker that knows the old text would take
+        // the new one for it.
+        self.language_worker = language_worker(self.language);
         self.mark_full_sync();
         let snapshot = self.editor.snapshot();
         self.line_ending = snapshot.text().line_ending();
@@ -4493,5 +4496,42 @@ mod host_language_tests {
         surface.set_language(Language::Plain);
         surface.flush_language();
         assert!(ranges(&surface).is_empty());
+    }
+
+    #[test]
+    fn text_put_in_place_of_an_empty_document_gets_its_own_colours() {
+        let grammars = std::sync::Arc::new(TextMateGrammars::new().unwrap());
+        grammars
+            .add(
+                "demo",
+                r#"{"scopeName":"source.demo","patterns":[
+                    {"name":"comment.block","begin":"/\\*","end":"\\*/"},
+                    {"name":"constant.numeric","match":"\\d+"}]}"#,
+            )
+            .unwrap();
+        let language = Language::Host(Box::leak(Box::new(HostLanguage::textmate(
+            LanguageConfig::new("demo"),
+            grammars,
+            "demo",
+        ))));
+        let mut surface = EditorSurface::with_language(
+            "",
+            mockaco_renderer::DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+            language,
+        );
+        surface.flush_language();
+        surface.replace_text("/*\n1\n*/ 2");
+        surface.flush_language();
+        let text = surface.document().text().slice(0..surface.document().len_bytes());
+        let tokens: Vec<_> = surface
+            .highlights
+            .tokens()
+            .iter()
+            .map(|token| (&text[token.range.clone()], token.kind.as_str()))
+            .collect();
+        // Line 2 is in the comment that line 1 opens.
+        assert!(tokens.contains(&("1", "comment")), "{tokens:?}");
+        assert!(tokens.contains(&("2", "number")), "{tokens:?}");
     }
 }
