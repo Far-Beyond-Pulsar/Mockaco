@@ -13,6 +13,10 @@ use streaming_iterator::StreamingIterator;
 use tree_sitter::{InputEdit, Language, Parser, Point, Query, QueryCursor};
 
 mod generic;
+mod host;
+mod textmate;
+pub use host::{HostLanguage, LanguageProviders};
+pub use textmate::{IndentFoldingProvider, TextMateGrammars, TextMateProvider};
 pub use generic::{
     lex, syntax_for_extension, syntax_for_id, Dialect, FoldStyle, GenericSyntaxProvider,
     LanguageSyntax, LexOutput, SYNTAXES,
@@ -265,6 +269,10 @@ pub trait SyntaxHighlightProvider: Send + Sync {
         snapshot: &DocumentSnapshot,
         range: Range<usize>,
     ) -> Result<HighlightResult, LanguageError>;
+
+    /// Tells a provider that keeps state how `before` became `after`, so the
+    /// next request only redoes what the edit changed. Called in edit order.
+    fn edit(&self, _before: &DocumentSnapshot, _after: &DocumentSnapshot, _changes: &ChangeMap) {}
 }
 
 /// Runtime provider seam for adding languages without coupling the editor to
@@ -607,6 +615,19 @@ impl SyntaxHighlightProvider for RustTreeSitterProvider {
             .as_ref()
             .ok_or_else(|| LanguageError::Provider("Tree-sitter returned no tree".into()))?;
         Ok(self.capture_highlights(tree, snapshot, range))
+    }
+
+    fn edit(&self, before: &DocumentSnapshot, after: &DocumentSnapshot, changes: &ChangeMap) {
+        // Only the versions and the change map are read; the full text is
+        // never copied across the thread.
+        let applied = AppliedTransaction {
+            before_version: before.version(),
+            after_version: after.version(),
+            text: Default::default(),
+            change_map: changes.clone(),
+            inverse: mockaco_core::Transaction::new(),
+        };
+        let _ = self.apply_transaction(before, after, &applied, 0..0);
     }
 }
 

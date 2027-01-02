@@ -13,9 +13,8 @@ use mockaco_diff::{
     DiffSide,
 };
 use mockaco_language::{
-    FontStyle, GenericSyntaxProvider,
-    IncrementalHighlights, LanguageSyntax, Rgba, RustTreeSitterProvider,
-    Theme, TokenKind, TokenStyle,
+    FontStyle, GenericSyntaxProvider, HostLanguage, IncrementalHighlights, LanguageProviders,
+    LanguageSyntax, Rgba, RustTreeSitterProvider, Theme, TokenKind, TokenStyle,
 };
 pub use mockaco_renderer::BlockPlacement;
 use mockaco_renderer::{WrapConfig, 
@@ -40,13 +39,17 @@ pub mod native;
 #[cfg(feature = "native-wgpui")]
 mod popups;
 
-/// Language the surface highlights and folds. Rust uses the bundled
-/// Tree-sitter grammar; every other known language uses the lexical provider.
+/// Language the surface highlights and folds. A host brings its own with
+/// [`Language::Host`]. Of the built-in ones, Rust uses the bundled Tree-sitter
+/// grammar and every other uses the lexical provider.
 #[derive(Debug, Clone, Copy)]
 pub enum Language {
     Plain,
     Rust,
     Syntax(&'static LanguageSyntax),
+    /// A language the host describes, with its own providers. The host makes
+    /// each one once and keeps it for the life of the program.
+    Host(&'static HostLanguage),
 }
 
 impl Language {
@@ -55,6 +58,7 @@ impl Language {
             Self::Plain => "text",
             Self::Rust => "rust",
             Self::Syntax(syntax) => syntax.id,
+            Self::Host(language) => language.config.id.as_str(),
         }
     }
 
@@ -80,31 +84,53 @@ impl Language {
             Self::Plain => None,
             Self::Rust => Some("//"),
             Self::Syntax(syntax) => syntax.line_comments.first().copied(),
+            Self::Host(language) => language.config.line_comment.as_deref(),
         }
     }
 }
 
 impl PartialEq for Language {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        match (self, other) {
+            // A host may replace a built-in language, or its own description
+            // of one, under the same id.
+            (Self::Host(left), Self::Host(right)) => std::ptr::eq(*left, *right),
+            (Self::Host(_), _) | (_, Self::Host(_)) => false,
+            _ => self.id() == other.id(),
+        }
     }
 }
 
 impl Eq for Language {}
 
-/// The worker that highlights and folds this surface's language, or `None`
-/// for plain text.
-fn language_worker(language: Language) -> Option<LanguageWorker> {
-    let provider = match language {
+/// What highlights and folds `language`, or `None` for plain text.
+fn language_providers(language: Language) -> Option<LanguageProviders> {
+    use std::sync::Arc;
+    Some(match language {
         Language::Plain => return None,
-        Language::Rust => Provider::Rust(std::sync::Arc::new(
-            RustTreeSitterProvider::new().expect("Rust Tree-sitter provider loads"),
-        )),
-        Language::Syntax(syntax) => {
-            Provider::Generic(std::sync::Arc::new(GenericSyntaxProvider::new(syntax)))
+        Language::Rust => {
+            let provider = Arc::new(
+                RustTreeSitterProvider::new().expect("Rust Tree-sitter provider loads"),
+            );
+            LanguageProviders {
+                highlighter: provider.clone(),
+                folder: Some(provider),
+            }
         }
-    };
-    Some(LanguageWorker::spawn(provider))
+        Language::Syntax(syntax) => {
+            let provider = Arc::new(GenericSyntaxProvider::new(syntax));
+            LanguageProviders {
+                highlighter: provider.clone(),
+                folder: Some(provider),
+            }
+        }
+        Language::Host(language) => language.providers()?,
+    })
+}
+
+/// The worker that highlights and folds this surface's language.
+fn language_worker(language: Language) -> Option<LanguageWorker> {
+    language_providers(language).map(|providers| LanguageWorker::spawn(Provider(providers)))
 }
 
 /// Minimum digits reserved for line numbers.
@@ -691,6 +717,9 @@ pub struct EditorSurface {
     detected_indent: Option<IndentStyle>,
     /// The host's setting, used when the text does not say.
     fallback_indent: IndentStyle,
+    /// The project's indentation and line ending, which win over the text.
+    indent_override: Option<IndentStyle>,
+    line_ending_override: Option<&'static str>,
     display: DisplayMap,
     language_worker: Option<LanguageWorker>,
     /// The analysis last sent to the worker: `(document version, bytes)`.
@@ -767,6 +796,8 @@ impl EditorSurface {
             line_ending: snapshot.text().line_ending(),
             detected_indent: detect_indent_style(snapshot.text()),
             fallback_indent: IndentStyle::default(),
+            indent_override: None,
+            line_ending_override: None,
             editor,
             display,
             language_worker,
@@ -799,19 +830,53 @@ impl EditorSurface {
     /// The line ending Enter and paste add: the one most lines of the loaded
     /// text had (`"\n"` without any).
     pub fn line_ending(&self) -> &'static str {
-        self.line_ending
+        self.line_ending_override.unwrap_or(self.line_ending)
     }
 
     /// What Tab, Shift+Tab and Enter indent this document with: what most of
     /// its indented lines used when it was loaded, else the host's
     /// [fallback](Self::set_indent_fallback).
     pub fn indent_style(&self) -> IndentStyle {
-        self.detected_indent.unwrap_or(self.fallback_indent)
+        self.indent_override
+            .or(self.detected_indent)
+            .unwrap_or(self.fallback_indent)
     }
 
     /// The host's setting for documents whose text does not say.
     pub fn set_indent_fallback(&mut self, style: IndentStyle) {
         self.fallback_indent = style;
+    }
+
+    /// Indents with `style` whatever the text uses (a project's
+    /// `.editorconfig`), or goes back to the text's own with `None`.
+    pub fn set_indent_override(&mut self, style: Option<IndentStyle>) {
+        self.indent_override = style;
+    }
+
+    /// Makes Enter and paste add `ending` whatever the text uses, or goes
+    /// back to the text's own with `None`.
+    pub fn set_line_ending_override(&mut self, ending: Option<&'static str>) {
+        self.line_ending_override = ending;
+    }
+
+    /// How many columns a tab stop spans. The layout is redone.
+    pub fn set_tab_width(&mut self, width: usize) {
+        let mut config = self.display.config().clone();
+        let width = width.max(1);
+        if config.tab_width == width {
+            return;
+        }
+        config.tab_width = width;
+        if let Some(wrap) = config.wrap.as_mut() {
+            wrap.tab_width = width;
+        }
+        let snapshot = self.editor.snapshot();
+        let mut display = DisplayMap::with_folds(&snapshot, config, self.display.folds().clone());
+        display.set_blocks(self.display.blocks().to_vec());
+        self.display = display;
+        self.recompute_scroll_viewport();
+        self.ensure_language_state_for_viewport();
+        self.invalidation.push(InvalidationKind::Geometry, None);
     }
 
     /// Switches the highlighting/folding language and re-derives the
@@ -1477,6 +1542,28 @@ impl EditorSurface {
         let applied = self.editor.apply_with_result(transaction, grouping)?;
         self.follow_edit(&before_snapshot, &applied)?;
         Ok(applied)
+    }
+
+    /// [`Self::apply_transaction`] for an edit made on save: carets stay
+    /// where they are (see [`EditorState::apply_keeping_carets`]).
+    pub fn apply_keeping_carets(
+        &mut self,
+        transaction: &Transaction,
+        grouping: Grouping,
+    ) -> Result<mockaco_core::AppliedTransaction, SurfaceError> {
+        let before_snapshot = self.editor.snapshot();
+        let applied = self.editor.apply_keeping_carets(transaction, grouping)?;
+        self.follow_edit(&before_snapshot, &applied)?;
+        Ok(applied)
+    }
+
+    /// Makes the edits until [`Self::end_undo_group`] one undo step.
+    pub fn begin_undo_group(&mut self) {
+        self.editor.begin_undo_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.editor.end_undo_group();
     }
 
     /// Brings everything derived from the text up to date with one applied
@@ -4286,6 +4373,40 @@ mod wrap_tests {
     use mockaco_renderer::DisplayConfig;
 
     #[test]
+    fn an_edit_on_save_keeps_the_caret_and_undoes_in_one_step() {
+        use mockaco_core::{Edit, Grouping, Selection, SelectionSet, Transaction};
+        let mut surface = EditorSurface::new(
+            "ab  \ncd",
+            DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+        );
+        // At the end of the text, and inside what a formatter replaces.
+        surface.editor.set_selections(SelectionSet::new([Selection::caret(7)]));
+        surface.begin_undo_group();
+        let trim = Transaction::from_edits([Edit::replace(2..4, "")]);
+        surface
+            .apply_keeping_carets(&trim, Grouping::CurrentGroup)
+            .unwrap();
+        let newline = Transaction::from_edits([Edit::insert(5, "\n")]);
+        surface
+            .apply_keeping_carets(&newline, Grouping::CurrentGroup)
+            .unwrap();
+        surface.end_undo_group();
+        assert_eq!(surface.document().text().to_string(), "ab\ncd\n");
+        let caret = surface.editor().selections().primary().unwrap();
+        assert_eq!((caret.anchor, caret.head), (5, 5));
+
+        let whole = Transaction::from_edits([Edit::replace(0..6, "AB\nCD\n")]);
+        surface
+            .apply_keeping_carets(&whole, Grouping::Separate)
+            .unwrap();
+        assert_eq!(surface.editor().selections().primary().unwrap().head, 5);
+        assert!(surface.undo());
+        assert!(surface.undo());
+        assert_eq!(surface.document().text().to_string(), "ab  \ncd");
+    }
+
+    #[test]
     fn rewraps_at_words_and_keeps_the_caret_on_its_row() {
         let mut surface = EditorSurface::with_language(
             "alpha beta gamma\nx\n",
@@ -4316,5 +4437,61 @@ mod wrap_tests {
         assert_eq!(press(&mut surface, Key::Home), 6);
         assert!(surface.set_wrap_width(None));
         assert_eq!(surface.display().row_count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod host_language_tests {
+    use super::*;
+    use mockaco_language::{LanguageConfig, TextMateGrammars};
+
+    #[test]
+    fn a_host_language_colours_the_surface_and_follows_edits() {
+        let grammars = std::sync::Arc::new(TextMateGrammars::new().unwrap());
+        grammars
+            .add(
+                "demo",
+                r#"{"scopeName":"source.demo","patterns":[
+                    {"name":"constant.numeric","match":"\\d+"}]}"#,
+            )
+            .unwrap();
+        // A host keeps each language for the life of the program.
+        let language = Language::Host(Box::leak(Box::new(HostLanguage::textmate(
+            // The id of a built-in language, which must not make them equal.
+            LanguageConfig::new("rust").line_comment("#"),
+            grammars,
+            "demo",
+        ))));
+        assert_ne!(language, Language::Rust);
+        assert_eq!(language.line_comment(), Some("#"));
+        let mut surface = EditorSurface::with_language(
+            "fn 1",
+            mockaco_renderer::DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+            Language::Plain,
+        );
+        surface.set_language(language);
+        surface.flush_language();
+        let ranges = |surface: &EditorSurface| {
+            surface
+                .highlights
+                .tokens()
+                .iter()
+                .map(|token| (token.range.clone(), token.kind.as_str().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranges(&surface), [(3..4, "number".to_owned())]);
+        let end = surface.document().len_bytes();
+        surface
+            .apply_transaction(&Transaction::new().insert(end, " 2"), Grouping::Separate)
+            .unwrap();
+        surface.flush_language();
+        assert_eq!(
+            ranges(&surface),
+            [(3..4, "number".to_owned()), (5..6, "number".to_owned())]
+        );
+        surface.set_language(Language::Plain);
+        surface.flush_language();
+        assert!(ranges(&surface).is_empty());
     }
 }

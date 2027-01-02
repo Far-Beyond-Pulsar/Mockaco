@@ -1468,6 +1468,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferroni"
+version = "2.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "052c4bfb36aac0fe1f4bdbab276e14c9eca89067e598ecd0331a8684cbc21df6"
+dependencies = [
+ "aho-corasick",
+ "bitflags 2.13.2",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+ "smallvec",
+]
+
+[[package]]
 name = "filetime"
 version = "0.2.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2541,6 +2555,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 
 [[package]]
+name = "irosashi"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c7545b95e3f8a5002a24dcef4088617d043ac61e663cc40965c3cb2d3a8b1d6"
+dependencies = [
+ "bitflags 2.13.2",
+ "ferroni",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "is-docker"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3057,6 +3084,7 @@ dependencies = [
 name = "mockaco-language"
 version = "0.1.0"
 dependencies = [
+ "irosashi",
  "mockaco-core",
  "streaming-iterator",
  "tree-sitter",
