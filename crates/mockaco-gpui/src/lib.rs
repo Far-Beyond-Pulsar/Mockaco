@@ -717,6 +717,9 @@ pub struct EditorSurface {
     detected_indent: Option<IndentStyle>,
     /// The host's setting, used when the text does not say.
     fallback_indent: IndentStyle,
+    /// The project's indentation and line ending, which win over the text.
+    indent_override: Option<IndentStyle>,
+    line_ending_override: Option<&'static str>,
     display: DisplayMap,
     language_worker: Option<LanguageWorker>,
     /// The analysis last sent to the worker: `(document version, bytes)`.
@@ -793,6 +796,8 @@ impl EditorSurface {
             line_ending: snapshot.text().line_ending(),
             detected_indent: detect_indent_style(snapshot.text()),
             fallback_indent: IndentStyle::default(),
+            indent_override: None,
+            line_ending_override: None,
             editor,
             display,
             language_worker,
@@ -825,19 +830,53 @@ impl EditorSurface {
     /// The line ending Enter and paste add: the one most lines of the loaded
     /// text had (`"\n"` without any).
     pub fn line_ending(&self) -> &'static str {
-        self.line_ending
+        self.line_ending_override.unwrap_or(self.line_ending)
     }
 
     /// What Tab, Shift+Tab and Enter indent this document with: what most of
     /// its indented lines used when it was loaded, else the host's
     /// [fallback](Self::set_indent_fallback).
     pub fn indent_style(&self) -> IndentStyle {
-        self.detected_indent.unwrap_or(self.fallback_indent)
+        self.indent_override
+            .or(self.detected_indent)
+            .unwrap_or(self.fallback_indent)
     }
 
     /// The host's setting for documents whose text does not say.
     pub fn set_indent_fallback(&mut self, style: IndentStyle) {
         self.fallback_indent = style;
+    }
+
+    /// Indents with `style` whatever the text uses (a project's
+    /// `.editorconfig`), or goes back to the text's own with `None`.
+    pub fn set_indent_override(&mut self, style: Option<IndentStyle>) {
+        self.indent_override = style;
+    }
+
+    /// Makes Enter and paste add `ending` whatever the text uses, or goes
+    /// back to the text's own with `None`.
+    pub fn set_line_ending_override(&mut self, ending: Option<&'static str>) {
+        self.line_ending_override = ending;
+    }
+
+    /// How many columns a tab stop spans. The layout is redone.
+    pub fn set_tab_width(&mut self, width: usize) {
+        let mut config = self.display.config().clone();
+        let width = width.max(1);
+        if config.tab_width == width {
+            return;
+        }
+        config.tab_width = width;
+        if let Some(wrap) = config.wrap.as_mut() {
+            wrap.tab_width = width;
+        }
+        let snapshot = self.editor.snapshot();
+        let mut display = DisplayMap::with_folds(&snapshot, config, self.display.folds().clone());
+        display.set_blocks(self.display.blocks().to_vec());
+        self.display = display;
+        self.recompute_scroll_viewport();
+        self.ensure_language_state_for_viewport();
+        self.invalidation.push(InvalidationKind::Geometry, None);
     }
 
     /// Switches the highlighting/folding language and re-derives the
@@ -1503,6 +1542,28 @@ impl EditorSurface {
         let applied = self.editor.apply_with_result(transaction, grouping)?;
         self.follow_edit(&before_snapshot, &applied)?;
         Ok(applied)
+    }
+
+    /// [`Self::apply_transaction`] for an edit made on save: carets stay
+    /// where they are (see [`EditorState::apply_keeping_carets`]).
+    pub fn apply_keeping_carets(
+        &mut self,
+        transaction: &Transaction,
+        grouping: Grouping,
+    ) -> Result<mockaco_core::AppliedTransaction, SurfaceError> {
+        let before_snapshot = self.editor.snapshot();
+        let applied = self.editor.apply_keeping_carets(transaction, grouping)?;
+        self.follow_edit(&before_snapshot, &applied)?;
+        Ok(applied)
+    }
+
+    /// Makes the edits until [`Self::end_undo_group`] one undo step.
+    pub fn begin_undo_group(&mut self) {
+        self.editor.begin_undo_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.editor.end_undo_group();
     }
 
     /// Brings everything derived from the text up to date with one applied
@@ -4310,6 +4371,40 @@ mod tests {
 mod wrap_tests {
     use super::*;
     use mockaco_renderer::DisplayConfig;
+
+    #[test]
+    fn an_edit_on_save_keeps_the_caret_and_undoes_in_one_step() {
+        use mockaco_core::{Edit, Grouping, Selection, SelectionSet, Transaction};
+        let mut surface = EditorSurface::new(
+            "ab  \ncd",
+            DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+        );
+        // At the end of the text, and inside what a formatter replaces.
+        surface.editor.set_selections(SelectionSet::new([Selection::caret(7)]));
+        surface.begin_undo_group();
+        let trim = Transaction::from_edits([Edit::replace(2..4, "")]);
+        surface
+            .apply_keeping_carets(&trim, Grouping::CurrentGroup)
+            .unwrap();
+        let newline = Transaction::from_edits([Edit::insert(5, "\n")]);
+        surface
+            .apply_keeping_carets(&newline, Grouping::CurrentGroup)
+            .unwrap();
+        surface.end_undo_group();
+        assert_eq!(surface.document().text().to_string(), "ab\ncd\n");
+        let caret = surface.editor().selections().primary().unwrap();
+        assert_eq!((caret.anchor, caret.head), (5, 5));
+
+        let whole = Transaction::from_edits([Edit::replace(0..6, "AB\nCD\n")]);
+        surface
+            .apply_keeping_carets(&whole, Grouping::Separate)
+            .unwrap();
+        assert_eq!(surface.editor().selections().primary().unwrap().head, 5);
+        assert!(surface.undo());
+        assert!(surface.undo());
+        assert_eq!(surface.document().text().to_string(), "ab  \ncd");
+    }
 
     #[test]
     fn rewraps_at_words_and_keeps_the_caret_on_its_row() {

@@ -19,7 +19,7 @@ use crate::intel::{
 };
 use crate::markdown;
 use crate::popups::{self, DiagnosticLine, DocsPanel, HoverCard, PopupColors};
-use mockaco_core::{Edit, Grouping, Selection, SelectionSet, Transaction};
+use mockaco_core::{Edit, Grouping, Selection, SelectionSet, Text, Transaction};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ops::Range;
@@ -379,19 +379,7 @@ impl WgpuiEditorView {
         if self.read_only || edits.is_empty() {
             return;
         }
-        let eol = self.surface.line_ending();
-        let converted: Vec<Edit> = {
-            let text = self.surface.document().text();
-            edits
-                .iter()
-                .filter_map(|edit| {
-                    let start = text.utf16_position_to_byte(edit.start).ok()?;
-                    let end = text.utf16_position_to_byte(edit.end).ok()?;
-                    let new_text = intel::with_line_ending(&edit.new_text, eol);
-                    Some(Edit::replace(start..end.max(start), new_text))
-                })
-                .collect()
-        };
+        let converted = self.convert_position_edits(edits);
         if converted.is_empty() {
             return;
         }
@@ -405,6 +393,61 @@ impl WgpuiEditorView {
             cx.emit(EditorEvent::Changed);
             cx.notify();
         }
+    }
+
+    /// Reformats and tidies the document as it is saved, as one undo step
+    /// that leaves the carets where they are: first `formatted` (a
+    /// formatter's edits), then what `tidy` asks of the resulting text.
+    /// Returns whether the text changed.
+    pub fn apply_save_edits(
+        &mut self,
+        formatted: Vec<PositionEdit>,
+        tidy: impl FnOnce(&Text) -> Vec<Edit>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let converted = self.convert_position_edits(formatted);
+        self.surface.begin_undo_group();
+        let mut changed = false;
+        let mut apply = |view: &mut Self, edits: Vec<Edit>| {
+            if edits.is_empty() {
+                return;
+            }
+            let transaction = Transaction::from_edits(edits);
+            if view
+                .surface
+                .apply_keeping_carets(&transaction, Grouping::CurrentGroup)
+                .is_ok()
+            {
+                changed = true;
+            }
+        };
+        apply(self, converted);
+        let tidied = tidy(self.surface.document().text());
+        apply(self, tidied);
+        self.surface.end_undo_group();
+        if changed {
+            self.follow_change(false, cx);
+            cx.emit(EditorEvent::Changed);
+            cx.notify();
+        }
+        changed
+    }
+
+    fn convert_position_edits(&self, edits: Vec<PositionEdit>) -> Vec<Edit> {
+        let eol = self.surface.line_ending();
+        let text = self.surface.document().text();
+        edits
+            .iter()
+            .filter_map(|edit| {
+                let start = text.utf16_position_to_byte(edit.start).ok()?;
+                let end = text.utf16_position_to_byte(edit.end).ok()?;
+                let new_text = intel::with_line_ending(&edit.new_text, eol);
+                Some(Edit::replace(start..end.max(start), new_text))
+            })
+            .collect()
     }
 
     /// Adds the language server's own completion trigger characters (its
