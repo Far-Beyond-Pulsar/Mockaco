@@ -13,9 +13,8 @@ use mockaco_diff::{
     DiffSide,
 };
 use mockaco_language::{
-    FontStyle, GenericSyntaxProvider,
-    IncrementalHighlights, LanguageSyntax, Rgba, RustTreeSitterProvider,
-    Theme, TokenKind, TokenStyle,
+    FontStyle, GenericSyntaxProvider, HostLanguage, IncrementalHighlights, LanguageProviders,
+    LanguageSyntax, Rgba, RustTreeSitterProvider, Theme, TokenKind, TokenStyle,
 };
 pub use mockaco_renderer::BlockPlacement;
 use mockaco_renderer::{WrapConfig, 
@@ -40,13 +39,17 @@ pub mod native;
 #[cfg(feature = "native-wgpui")]
 mod popups;
 
-/// Language the surface highlights and folds. Rust uses the bundled
-/// Tree-sitter grammar; every other known language uses the lexical provider.
+/// Language the surface highlights and folds. A host brings its own with
+/// [`Language::Host`]. Of the built-in ones, Rust uses the bundled Tree-sitter
+/// grammar and every other uses the lexical provider.
 #[derive(Debug, Clone, Copy)]
 pub enum Language {
     Plain,
     Rust,
     Syntax(&'static LanguageSyntax),
+    /// A language the host describes, with its own providers. The host makes
+    /// each one once and keeps it for the life of the program.
+    Host(&'static HostLanguage),
 }
 
 impl Language {
@@ -55,6 +58,7 @@ impl Language {
             Self::Plain => "text",
             Self::Rust => "rust",
             Self::Syntax(syntax) => syntax.id,
+            Self::Host(language) => language.config.id.as_str(),
         }
     }
 
@@ -80,31 +84,53 @@ impl Language {
             Self::Plain => None,
             Self::Rust => Some("//"),
             Self::Syntax(syntax) => syntax.line_comments.first().copied(),
+            Self::Host(language) => language.config.line_comment.as_deref(),
         }
     }
 }
 
 impl PartialEq for Language {
     fn eq(&self, other: &Self) -> bool {
-        self.id() == other.id()
+        match (self, other) {
+            // A host may replace a built-in language, or its own description
+            // of one, under the same id.
+            (Self::Host(left), Self::Host(right)) => std::ptr::eq(*left, *right),
+            (Self::Host(_), _) | (_, Self::Host(_)) => false,
+            _ => self.id() == other.id(),
+        }
     }
 }
 
 impl Eq for Language {}
 
-/// The worker that highlights and folds this surface's language, or `None`
-/// for plain text.
-fn language_worker(language: Language) -> Option<LanguageWorker> {
-    let provider = match language {
+/// What highlights and folds `language`, or `None` for plain text.
+fn language_providers(language: Language) -> Option<LanguageProviders> {
+    use std::sync::Arc;
+    Some(match language {
         Language::Plain => return None,
-        Language::Rust => Provider::Rust(std::sync::Arc::new(
-            RustTreeSitterProvider::new().expect("Rust Tree-sitter provider loads"),
-        )),
-        Language::Syntax(syntax) => {
-            Provider::Generic(std::sync::Arc::new(GenericSyntaxProvider::new(syntax)))
+        Language::Rust => {
+            let provider = Arc::new(
+                RustTreeSitterProvider::new().expect("Rust Tree-sitter provider loads"),
+            );
+            LanguageProviders {
+                highlighter: provider.clone(),
+                folder: Some(provider),
+            }
         }
-    };
-    Some(LanguageWorker::spawn(provider))
+        Language::Syntax(syntax) => {
+            let provider = Arc::new(GenericSyntaxProvider::new(syntax));
+            LanguageProviders {
+                highlighter: provider.clone(),
+                folder: Some(provider),
+            }
+        }
+        Language::Host(language) => language.providers()?,
+    })
+}
+
+/// The worker that highlights and folds this surface's language.
+fn language_worker(language: Language) -> Option<LanguageWorker> {
+    language_providers(language).map(|providers| LanguageWorker::spawn(Provider(providers)))
 }
 
 /// Minimum digits reserved for line numbers.
@@ -4316,5 +4342,61 @@ mod wrap_tests {
         assert_eq!(press(&mut surface, Key::Home), 6);
         assert!(surface.set_wrap_width(None));
         assert_eq!(surface.display().row_count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod host_language_tests {
+    use super::*;
+    use mockaco_language::{LanguageConfig, TextMateGrammars};
+
+    #[test]
+    fn a_host_language_colours_the_surface_and_follows_edits() {
+        let grammars = std::sync::Arc::new(TextMateGrammars::new().unwrap());
+        grammars
+            .add(
+                "demo",
+                r#"{"scopeName":"source.demo","patterns":[
+                    {"name":"constant.numeric","match":"\\d+"}]}"#,
+            )
+            .unwrap();
+        // A host keeps each language for the life of the program.
+        let language = Language::Host(Box::leak(Box::new(HostLanguage::textmate(
+            // The id of a built-in language, which must not make them equal.
+            LanguageConfig::new("rust").line_comment("#"),
+            grammars,
+            "demo",
+        ))));
+        assert_ne!(language, Language::Rust);
+        assert_eq!(language.line_comment(), Some("#"));
+        let mut surface = EditorSurface::with_language(
+            "fn 1",
+            mockaco_renderer::DisplayConfig::unwrapped(),
+            SurfaceGeometry::default(),
+            Language::Plain,
+        );
+        surface.set_language(language);
+        surface.flush_language();
+        let ranges = |surface: &EditorSurface| {
+            surface
+                .highlights
+                .tokens()
+                .iter()
+                .map(|token| (token.range.clone(), token.kind.as_str().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranges(&surface), [(3..4, "number".to_owned())]);
+        let end = surface.document().len_bytes();
+        surface
+            .apply_transaction(&Transaction::new().insert(end, " 2"), Grouping::Separate)
+            .unwrap();
+        surface.flush_language();
+        assert_eq!(
+            ranges(&surface),
+            [(3..4, "number".to_owned()), (5..6, "number".to_owned())]
+        );
+        surface.set_language(Language::Plain);
+        surface.flush_language();
+        assert!(ranges(&surface).is_empty());
     }
 }

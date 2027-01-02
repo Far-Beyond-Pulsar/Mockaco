@@ -226,6 +226,9 @@ fn highlight_code(language: Language, code: &str, theme: &SurfaceTheme) -> Vec<C
         Language::Syntax(syntax) => GenericSyntaxProvider::new(syntax)
             .highlight(&snapshot, 0..code.len())
             .ok(),
+        Language::Host(language) => language
+            .providers()
+            .and_then(|p| p.highlighter.highlight(&snapshot, 0..code.len()).ok()),
         Language::Plain => None,
     };
     let Some(result) = result else {
