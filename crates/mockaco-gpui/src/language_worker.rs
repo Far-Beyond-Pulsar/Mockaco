@@ -1,6 +1,6 @@
 //! Syntax highlighting and folding off the frame path.
 //!
-//! Parsing a cold Tree-sitter window costs milliseconds to tens of
+//! Parsing a cold window costs milliseconds to tens of
 //! milliseconds; done synchronously it stalls scrolling. Each surface owns one
 //! worker thread instead. The surface sends edits (to keep the incremental
 //! parse current) and analysis requests for the rows around the viewport; the
@@ -12,21 +12,14 @@
 //! scrollbar is dragged through a huge file, the windows the viewport passed
 //! by on the way are never parsed.
 
-use mockaco_core::{AppliedTransaction, ChangeMap, DocumentSnapshot, Transaction};
-use mockaco_language::{
-    FoldRange, FoldingProvider, GenericSyntaxProvider, HighlightResult, RustTreeSitterProvider,
-    SyntaxHighlightProvider,
-};
+use mockaco_core::{ChangeMap, DocumentSnapshot};
+use mockaco_language::{FoldRange, HighlightResult, LanguageProviders};
 use std::fmt;
 use std::ops::Range;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
 
 #[derive(Clone)]
-pub(crate) enum Provider {
-    Rust(Arc<RustTreeSitterProvider>),
-    Generic(Arc<GenericSyntaxProvider>),
-}
+pub(crate) struct Provider(pub(crate) LanguageProviders);
 
 impl Provider {
     fn analyze(
@@ -34,32 +27,15 @@ impl Provider {
         snapshot: &DocumentSnapshot,
         range: Range<usize>,
     ) -> (Option<HighlightResult>, Option<Vec<FoldRange>>) {
-        match self {
-            Self::Rust(provider) => (
-                provider.highlight(snapshot, range.clone()).ok(),
-                provider.fold_ranges(snapshot, range).ok(),
-            ),
-            Self::Generic(provider) => (
-                provider.highlight(snapshot, range.clone()).ok(),
-                provider.fold_ranges(snapshot, range).ok(),
-            ),
-        }
+        let folds = self.0.folder.as_ref();
+        (
+            self.0.highlighter.highlight(snapshot, range.clone()).ok(),
+            folds.and_then(|folder| folder.fold_ranges(snapshot, range).ok()),
+        )
     }
 
     fn edit(&self, before: &DocumentSnapshot, after: &DocumentSnapshot, changes: &ChangeMap) {
-        if let Self::Rust(provider) = self {
-            // Only the versions and the change map are read; the full text
-            // is never copied across the thread.
-            let applied = AppliedTransaction {
-                before_version: before.version(),
-                after_version: after.version(),
-                text: Default::default(),
-                change_map: changes.clone(),
-                inverse: Transaction::new(),
-            };
-            let range = 0..0;
-            let _ = provider.apply_transaction(before, after, &applied, range);
-        }
+        self.0.highlighter.edit(before, after, changes);
     }
 }
 

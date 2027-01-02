@@ -1105,7 +1105,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 /// Indentation-based fold regions. When `headings` is set, Markdown headings
 /// open sections that end at the next heading of equal or higher rank.
-fn indent_folds(text: &str, base_line: usize, headings: bool) -> Vec<FoldRange> {
+pub(crate) fn indent_folds(text: &str, base_line: usize, headings: bool) -> Vec<FoldRange> {
     let mut folds = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut last_content: Option<usize> = None;
