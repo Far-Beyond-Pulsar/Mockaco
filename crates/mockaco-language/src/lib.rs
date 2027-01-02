@@ -559,7 +559,7 @@ impl RustTreeSitterProvider {
             |node: tree_sitter::Node<'_>| snapshot.text().byte_chunks_in(node.byte_range()),
         );
         while let Some(capture) = captures.next() {
-            let query_capture = capture.0.captures[capture.1];
+            let query_capture = capture.0.captures()[capture.1];
             let node = query_capture.node;
             let start = node.start_byte().max(range.start);
             let end = node.end_byte().min(range.end);
